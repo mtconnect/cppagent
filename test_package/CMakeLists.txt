@@ -198,7 +198,17 @@ macro(add_agent_test AGENT_TEST_NAME ADD_TEST_HELPER SUB_FOLDER)
   # Organize into folders
   set_target_properties(${AGENT_TEST_NAME}_test PROPERTIES FOLDER "test/${SUB_FOLDER}")
 
-  gtest_discover_tests(${AGENT_TEST_NAME}_test DISCOVERY_MODE PRE_TEST)
+  # Fill freed memory with a pattern so use-after-free bugs show up as corrupted data
+  # (see GHSA-5qr8-cfvx-c7vx).
+  if(APPLE)
+    gtest_discover_tests(${AGENT_TEST_NAME}_test DISCOVERY_MODE PRE_TEST
+      PROPERTIES ENVIRONMENT "MallocScribble=1")
+  elseif(UNIX)
+    gtest_discover_tests(${AGENT_TEST_NAME}_test DISCOVERY_MODE PRE_TEST
+      PROPERTIES ENVIRONMENT "MALLOC_PERTURB_=85")
+  else()
+    gtest_discover_tests(${AGENT_TEST_NAME}_test DISCOVERY_MODE PRE_TEST)
+  endif()
 
   if(MSVC AND ${ARGC} GREATER 3)
     message(info ": Setting /bigobj for ${_sources}")
