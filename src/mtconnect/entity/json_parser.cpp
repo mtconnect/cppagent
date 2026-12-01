@@ -182,7 +182,7 @@ namespace mtconnect {
       NAMED_SCOPE("entity.json_parser");
       EntityPtr entity;
       rj::Document jsonDoc;
-      jsonDoc.Parse(document.c_str());
+      jsonDoc.Parse<rj::kParseIterativeFlag>(document.c_str());
 
       if (jsonDoc.HasParseError())
       {
