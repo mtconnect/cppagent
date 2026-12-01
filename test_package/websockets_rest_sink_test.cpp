@@ -654,3 +654,43 @@ TEST_F(WebsocketsRestSinkTest, should_return_error_for_bad_parameter_value)
                           "query parameter 'at': invalid type, expected uint64");
   }
 }
+
+// GHSA-5qr8-cfvx-c7vx: A streaming sample with an invalid count used to fail on the first chunk,
+// which closed the websocket session and released the request manager state. The next request on
+// the same connection then dereferenced a null HTTP request and crashed the agent.
+TEST_F(WebsocketsRestSinkTest, should_reject_streaming_sample_with_invalid_count_before_streaming)
+{
+  addAdapter();
+
+  m_agentTestHelper->m_adapter->processData("2026-01-01T12:00:00Z|avail|AVAILABLE");
+
+  {
+    PARSE_XML_WS_RESPONSE(
+        R"({ "id": "1", "request": "sample", "format": "xml", "interval": 100, "count": 0 })");
+    ASSERT_EQ("1", id);
+    ASSERT_XML_PATH_EQUAL(doc, "//m:OutOfRange@errorCode", "OUT_OF_RANGE");
+    ASSERT_XML_PATH_EQUAL(doc, "//m:OutOfRange/m:QueryParameter@name", "count");
+  }
+
+  // The session must still be usable after the error.
+  m_agentTestHelper->m_ioContext.run_for(50ms);
+
+  {
+    PARSE_XML_WS_RESPONSE(R"({ "id": "2", "request": "probe"})");
+    ASSERT_EQ("2", id);
+    ASSERT_XML_PATH_EQUAL(doc, "//m:Devices/m:Device@name", "LinuxCNC");
+  }
+}
+
+TEST_F(WebsocketsRestSinkTest, should_reject_streaming_sample_with_count_larger_than_buffer)
+{
+  addAdapter();
+
+  {
+    PARSE_XML_WS_RESPONSE(
+        R"({ "id": "1", "request": "sample", "format": "xml", "interval": 100, "count": 10000 })");
+    ASSERT_EQ("1", id);
+    ASSERT_XML_PATH_EQUAL(doc, "//m:OutOfRange@errorCode", "OUT_OF_RANGE");
+    ASSERT_XML_PATH_EQUAL(doc, "//m:OutOfRange/m:QueryParameter@name", "count");
+  }
+}

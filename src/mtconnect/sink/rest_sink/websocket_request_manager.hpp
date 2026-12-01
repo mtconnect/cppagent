@@ -54,11 +54,18 @@ namespace mtconnect::sink::rest_sink {
     /// @brief Destroy the request manager
     ~WebsocketRequestManager() {}
 
-    /// @brief clear the request and the set of requests
+    /// @brief release the HTTP request and what each request holds on to
+    ///
+    /// The request entries themselves are not destroyed: a response that is still being written
+    /// refers to the stream buffer of its request. They go away with the manager.
     void reset()
     {
       m_httpRequest.reset();
-      m_requests.clear();
+      for (auto& request : m_requests)
+      {
+        request.second.m_complete = nullptr;
+        request.second.m_request.reset();
+      }
     }
 
     /// @brief Set the current request (used for testing).

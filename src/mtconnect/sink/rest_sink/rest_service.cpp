@@ -1138,6 +1138,12 @@ namespace mtconnect {
 
       checkRange(printer, interval, -1, numeric_limits<int>().max(), "interval");
       checkRange(printer, heartbeatIn, 1, numeric_limits<int>().max(), "heartbeat");
+      {
+        // Same limits as fetchSampleData(), applied before the stream is set up so an invalid
+        // count is reported as a request error instead of failing the first chunk.
+        int upperCountLimit = m_sinkContract->getCircularBuffer().getBufferSize() + 1;
+        checkRange(printer, count, -upperCountLimit, upperCountLimit, "count", true);
+      }
       if (from)
       {
         std::lock_guard<CircularBuffer> lock(m_sinkContract->getCircularBuffer());

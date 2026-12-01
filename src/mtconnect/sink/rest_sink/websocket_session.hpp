@@ -351,6 +351,14 @@ namespace mtconnect::sink::rest_sink {
       if (ec)
         return super::fail(boost::beast::http::status::internal_server_error, "shutdown", ec);
 
+      // close() released the request manager. Do not parse anything that arrives afterwards and do
+      // not read again: the session goes away when its last handler has completed.
+      if (!super::m_isOpen)
+      {
+        LOG(debug) << "Message received after the websocket session was closed, ignoring";
+        return;
+      }
+
       if (len == 0)
       {
         LOG(debug) << "Empty message received";
@@ -403,6 +411,10 @@ namespace mtconnect::sink::rest_sink {
         LOG(error) << txt.str();
         super::fail(boost::beast::http::status::not_found, txt.str());
       }
+
+      // The request handler may have closed the session.
+      if (!super::m_isOpen)
+        return;
 
       derived().stream().async_read(
           m_buffer,

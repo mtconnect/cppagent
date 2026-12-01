@@ -111,6 +111,12 @@ public:
     m_done = true;
   }
 
+  void startRead()
+  {
+    m_done = false;
+    m_stream.async_read(m_buffer, beast::bind_front_handler(&Client::onRead, this));
+  }
+
   void request(const string& payload, asio::yield_context yield)
   {
     cout << "spawnRequest: done: false" << endl;
@@ -439,4 +445,104 @@ TEST_F(WebsocketsTest, should_return_error_for_an_invalid_command)
 
   ASSERT_TRUE(m_client->m_done);
   ASSERT_EQ("InvalidURI: 0.0.0.0: Command failed: sample", m_client->m_result);
+}
+
+// GHSA-5qr8-cfvx-c7vx: After a request handler closed the websocket session (as the streaming
+// sample error path does), the read loop kept running and the next message was parsed with a null
+// HTTP request, crashing the agent.
+TEST_F(WebsocketsTest, should_not_process_requests_after_session_is_closed)
+{
+  bool probeCalled = false;
+  auto probe = [&](SessionPtr session, RequestPtr request) -> bool {
+    probeCalled = true;
+    ResponsePtr resp = make_unique<Response>(status::ok);
+    resp->m_body = "All Devices for "s + *request->m_requestId;
+    resp->m_requestId = request->m_requestId;
+    session->writeResponse(std::move(resp));
+    return true;
+  };
+
+  // Simulates RestService::streamNextSampleChunk failing: write an error and close the session
+  // asynchronously, after the read loop has already been re-armed.
+  auto sample = [&](SessionPtr session, RequestPtr request) -> bool {
+    ResponsePtr resp = make_unique<Response>(status::bad_request);
+    resp->m_body = "Error for "s + *request->m_requestId;
+    resp->m_requestId = request->m_requestId;
+    session->writeFailureResponse(std::move(resp));
+    asio::post(m_context, [session]() { session->close(); });
+    return true;
+  };
+
+  m_server->addRouting({boost::beast::http::verb::get, "/probe", probe}).command("probe");
+  m_server->addRouting({boost::beast::http::verb::get, "/sample", sample}).command("sample");
+  m_server->addCommands();
+
+  start();
+  startClient();
+  ASSERT_TRUE(m_client->m_connected);
+
+  asio::spawn(m_context,
+              std::bind(&Client::request, m_client.get(), R"({"id":"1","request":"sample"})"s,
+                        std::placeholders::_1),
+              boost::asio::detached);
+  m_client->waitFor(2s, [this]() { return m_client->m_done; });
+  ASSERT_TRUE(m_client->m_done);
+  ASSERT_EQ("Error for 1", m_client->m_result);
+
+  // Let the posted close run.
+  m_context.run_for(50ms);
+
+  m_client->startRead();
+  for (auto msg : {R"({"id":"2","request":"probe"})"s, "not json"s})
+  {
+    asio::spawn(
+        m_context,
+        [this, msg](asio::yield_context yield) {
+          beast::error_code ec;
+          m_client->m_stream.async_write(asio::buffer(msg), yield[ec]);
+        },
+        boost::asio::detached);
+  }
+
+  m_client->waitFor(1s, [this]() { return m_client->m_done; });
+
+  ASSERT_FALSE(probeCalled);
+  ASSERT_NE("All Devices for 2", m_client->m_result);
+}
+
+// GHSA-5qr8-cfvx-c7vx: Closing the websocket session destroyed the request entries, including the
+// stream buffer a pending async_write was still sending from (heap use after free).
+TEST_F(WebsocketsTest, should_finish_writing_response_when_session_is_closed)
+{
+  string body;
+  body.reserve(4 * 1024 * 1024);
+  for (int i = 0; body.size() < 4 * 1024 * 1024; i++)
+    body.append(to_string(i)).append(";");
+
+  auto probe = [&](SessionPtr session, RequestPtr request) -> bool {
+    ResponsePtr resp = make_unique<Response>(status::ok);
+    resp->m_body = body;
+    resp->m_requestId = request->m_requestId;
+    session->writeResponse(std::move(resp));
+    // Close while the large response is still being written
+    session->close();
+    return true;
+  };
+
+  m_server->addRouting({boost::beast::http::verb::get, "/probe", probe}).command("probe");
+  m_server->addCommands();
+
+  start();
+  startClient();
+  ASSERT_TRUE(m_client->m_connected);
+
+  asio::spawn(m_context,
+              std::bind(&Client::request, m_client.get(), R"({"id":"1","request":"probe"})"s,
+                        std::placeholders::_1),
+              boost::asio::detached);
+  m_client->waitFor(5s, [this]() { return m_client->m_done; });
+
+  ASSERT_TRUE(m_client->m_done);
+  ASSERT_EQ(body.size(), m_client->m_result.size());
+  ASSERT_TRUE(body == m_client->m_result);
 }
