@@ -57,7 +57,7 @@ namespace mtconnect::parser {
     list<DevicePtr> deviceList;
 
     rj::Document doc;
-    doc.Parse(jsonDoc.c_str());
+    doc.Parse<rj::kParseIterativeFlag>(jsonDoc.c_str());
 
     if (doc.HasParseError())
     {
