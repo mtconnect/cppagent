@@ -210,7 +210,7 @@ jobs:
         Priority: optional
         Architecture: ${{ matrix.arch }}
         Installed-Size: $(du -sk --exclude=DEBIAN pkgroot | cut -f1)
-        Maintainer: Datanomix <support@datanomix.io>
+        Maintainer: Association for Manufacturing Technology <wsobel@amtonline.org>
         Description: MTConnect Agent for Ubuntu (${{ matrix.arch }})
         EOF
         FILE_NAME="mtconnect-agent_${PACKAGE_VERSION}_${{ matrix.arch }}.deb"
