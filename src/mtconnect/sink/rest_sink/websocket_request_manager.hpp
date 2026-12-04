@@ -130,7 +130,10 @@ namespace mtconnect::sink::rest_sink {
       using namespace std;
 
       Document doc;
-      doc.Parse(buffer.c_str());
+      // Parse iteratively: the default recursive parser uses one stack frame per nesting level,
+      // so a deeply nested message from a client exhausts the worker thread's stack
+      // (GHSA-vw7q-qc2r-cf92).
+      doc.Parse<kParseIterativeFlag>(buffer.c_str());
 
       RequestPtr request;
 
@@ -192,11 +195,24 @@ namespace mtconnect::sink::rest_sink {
             case rapidjson::kArrayType:
             {
               const auto& array = it.value.GetArray();
-              std::stringstream buf;
+              string str;
               for (const auto& s : array)
-                buf << s.GetString() << ";";
-              string str = buf.str();
-              str.erase(str.length() - 1);  // Remove last ;
+              {
+                // GetString() on a non-string value reads the value's bits as a pointer.
+                if (!s.IsString())
+                {
+                  stringstream err;
+                  err << "Websocket Read Error: array parameter '" << it.name.GetString()
+                      << "' must contain only strings";
+                  LOG(warning) << err.str();
+                  auto error = Error::make(Error::ErrorCode::INVALID_REQUEST, err.str());
+                  throw RestError(error, m_httpRequest->m_accepts, rest_sink::status::bad_request,
+                                  std::nullopt, "ERROR");
+                }
+                if (!str.empty())
+                  str += ';';
+                str.append(s.GetString(), s.GetStringLength());
+              }
               request->m_parameters.emplace(make_pair(it.name.GetString(), ParameterValue(str)));
               break;
             }

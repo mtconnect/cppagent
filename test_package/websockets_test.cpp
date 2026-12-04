@@ -379,6 +379,83 @@ TEST_F(WebsocketsTest, should_return_error_when_bad_json_is_sent)
   ASSERT_EQ("InvalidRequest: Websocket Read Error(offset (0)): Invalid value.", m_client->m_result);
 }
 
+// GHSA-vw7q-qc2r-cf92: deeply nested JSON must not exhaust the stack.
+TEST_F(WebsocketsTest, should_return_error_when_deeply_nested_json_is_sent)
+{
+  m_server->addRouting({boost::beast::http::verb::get, "/sample?interval={integer}",
+                        [](SessionPtr, RequestPtr) { return true; }})
+      .command("sample");
+  m_server->addCommands();
+
+  start();
+  startClient();
+
+  string nested(1'000'000, '[');
+  asio::spawn(m_context, std::bind(&Client::request, m_client.get(), nested, std::placeholders::_1),
+              boost::asio::detached);
+
+  m_client->waitFor(5s, [this]() { return m_client->m_done; });
+
+  ASSERT_TRUE(m_client->m_done);
+  ASSERT_EQ(0, m_client->m_result.find("InvalidRequest: Websocket Read Error"));
+}
+
+TEST_F(WebsocketsTest, should_return_error_when_array_parameter_has_non_string_values)
+{
+  bool called {false};
+  m_server->addRouting({boost::beast::http::verb::get, "/sample?interval={integer}",
+                        [&](SessionPtr, RequestPtr) { return called = true; }})
+      .command("sample");
+  m_server->addCommands();
+
+  start();
+  startClient();
+
+  asio::spawn(m_context,
+              std::bind(&Client::request, m_client.get(),
+                        R"({"id": "1", "request": "sample", "path": [1, {"a": 2}]})"s,
+                        std::placeholders::_1),
+              boost::asio::detached);
+
+  m_client->waitFor(2s, [this]() { return m_client->m_done; });
+
+  ASSERT_TRUE(m_client->m_done);
+  ASSERT_FALSE(called);
+  ASSERT_EQ("InvalidRequest: Websocket Read Error: array parameter 'path' must contain only strings",
+            m_client->m_result);
+}
+
+TEST_F(WebsocketsTest, should_accept_empty_array_parameter)
+{
+  string path {"unset"};
+  m_server->addRouting({boost::beast::http::verb::get, "/sample?path={string}&interval={integer}",
+                        [&](SessionPtr session, RequestPtr request) {
+                          path = request->parameter<string>("path").value_or("missing");
+                          ResponsePtr resp = make_unique<Response>(status::ok);
+                          resp->m_body = "ok";
+                          resp->m_requestId = request->m_requestId;
+                          session->writeResponse(std::move(resp), []() {});
+                          return true;
+                        }})
+      .command("sample");
+  m_server->addCommands();
+
+  start();
+  startClient();
+
+  asio::spawn(m_context,
+              std::bind(&Client::request, m_client.get(),
+                        R"({"id": "1", "request": "sample", "path": []})"s,
+                        std::placeholders::_1),
+              boost::asio::detached);
+
+  m_client->waitFor(2s, [this]() { return m_client->m_done; });
+
+  ASSERT_TRUE(m_client->m_done);
+  ASSERT_EQ("ok", m_client->m_result);
+  ASSERT_EQ("", path);
+}
+
 TEST_F(WebsocketsTest, should_return_multiple_errors_when_parameters_are_invalid)
 {
   weak_ptr<Session> savedSession;
