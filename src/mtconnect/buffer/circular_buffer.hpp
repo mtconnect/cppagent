@@ -197,18 +197,17 @@ namespace mtconnect::buffer {
     {
       std::lock_guard<std::recursive_mutex> lock(m_sequenceLock);
 
-      // Compute the closest checkpoint. If the checkpoint is after the
-      // first checkpoint and before the next incremental checkpoint,
-      // use first.
-      auto fi = (m_firstSequence / m_checkpointFreq);
-      auto in = (at / m_checkpointFreq);
-      int dt = int(in - fi) - 1;
+      // Count back from the newest checkpoint. The oldest periodic checkpoint
+      // can rotate out while its observations are still in the sliding buffer.
+      const auto interval = at / m_checkpointFreq;
+      const auto back = (m_sequence - 1) / m_checkpointFreq - interval;
+      const auto cps = interval * m_checkpointFreq;
 
       std::unique_ptr<Checkpoint> check;
       decltype(m_slidingBuffer.cbegin()) iter;
       decltype(m_slidingBuffer.cend()) end;
 
-      if (dt < 0)
+      if (cps <= m_firstSequence || back >= m_checkpoints.size())
       {
         check = std::make_unique<Checkpoint>(m_first, filterSet);
         if (at == m_firstSequence)
@@ -219,9 +218,9 @@ namespace mtconnect::buffer {
       }
       else
       {
-        check = std::make_unique<Checkpoint>(*m_checkpoints[dt], filterSet);
+        check = std::make_unique<Checkpoint>(*m_checkpoints[m_checkpoints.size() - 1 - back],
+                                             filterSet);
 
-        auto cps = in * m_checkpointFreq;
         if (at == cps)
           return check;
 

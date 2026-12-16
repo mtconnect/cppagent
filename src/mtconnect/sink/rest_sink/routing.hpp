@@ -122,6 +122,14 @@ namespace mtconnect::sink::rest_sink {
       return *this;
     }
 
+    /// @brief Document a binary download as the successful response in Swagger
+    /// @param[in] mimeType the media type of the download
+    Routing& binaryResponse(const std::string& mimeType)
+    {
+      m_binaryResponseType = mimeType;
+      return *this;
+    }
+
     /// @brief Added summary and description to the routing
     /// @param[in] summary optional summary
     /// @param[in] description optional description of the routing
@@ -175,6 +183,8 @@ namespace mtconnect::sink::rest_sink {
     /// @brief Get the brief summary fo the REST call for Swagger
     /// @returns optional string if summary is givem
     const auto& getSummary() const { return m_summary; }
+    /// @brief Get the media type if the success response is a binary download
+    const auto& getBinaryResponseType() const { return m_binaryResponseType; }
 
     /// @brief Get the list of path position in order
     /// @return the parameter list
@@ -660,6 +670,7 @@ namespace mtconnect::sink::rest_sink {
 
     std::optional<std::string> m_summary;
     std::optional<std::string> m_description;
+    std::optional<std::string> m_binaryResponseType;
 
     bool m_swagger = false;
     bool m_catchAll = false;

@@ -414,6 +414,10 @@ namespace mtconnect {
 
       void createCurrentRoutings();
 
+      void createMepRoutings();
+
+      ResponsePtr mepRequest(const RequestPtr& request, bool sample);
+
       void createAssetRoutings();
 
       // Current Data Collection

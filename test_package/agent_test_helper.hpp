@@ -67,6 +67,7 @@ namespace mtconnect {
           else
             m_body = response->m_body;
           m_mimeType = response->m_mimeType;
+          m_fields = response->m_fields;
           if (complete)
             complete();
         }
@@ -102,6 +103,7 @@ namespace mtconnect {
 
         std::string m_body;
         std::string m_mimeType;
+        decltype(Response::m_fields) m_fields;
         boost::beast::http::status m_code;
         std::chrono::seconds m_expires;
 

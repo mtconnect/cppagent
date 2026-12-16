@@ -149,11 +149,11 @@ namespace mtconnect {
       ///@{
 
       /// @brief lock the storage
-      auto lock() { return m_bufferLock.lock(); }
+      auto lock() const { return m_bufferLock.lock(); }
       /// @brief unlock the storage
-      auto unlock() { return m_bufferLock.unlock(); }
+      auto unlock() const { return m_bufferLock.unlock(); }
       /// @brief try to lock the storage
-      auto try_lock() { return m_bufferLock.try_lock(); }
+      auto try_lock() const { return m_bufferLock.try_lock(); }
       ///@}
 
     protected:
