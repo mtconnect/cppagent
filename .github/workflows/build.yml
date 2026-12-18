@@ -81,7 +81,7 @@ jobs:
       uses: turtlebrowser/get-conan@c171f295f3f507360ee018736a6608731aa2109d # v1.2
 
     - name: Initialize VS Dev Env
-      uses: seanmiddleditch/gha-setup-vsdevenv@cf96bf5b227cac6af28c04c4a4e69286ea444163 # master @ 2026-12-18
+      uses: seanmiddleditch/gha-setup-vsdevenv@cf96bf5b227cac6af28c04c4a4e69286ea444163 # v5
       with:
         arch: ${{ matrix.arch }}
         host_arch: ${{ matrix.arch }}
@@ -109,7 +109,9 @@ jobs:
       shell: bash
       run: |
         python -m pip install "cyclonedx-python-lib>=5.0.0,<6"
-        conan config install https://github.com/conan-io/conan-extensions.git
+        git clone https://github.com/conan-io/conan-extensions.git /tmp/conan-ext
+        git -C /tmp/conan-ext checkout 0cfbf82d6f2d9dbb53baaa49d03eaa519abf8043
+        conan config install /tmp/conan-ext
         SBOM="${ZIP_DIR}/agent-${{ github.ref_name }}-${{ matrix.arch }}.cdx.json"
         conan sbom:cyclonedx . -pr conan/profiles/${{ matrix.profile }} -o "&:shared=${{ matrix.shared }}" --format 1.4_json --out-file "$SBOM"
         test -s "$SBOM" || { echo "SBOM missing or empty: $SBOM"; exit 1; }
@@ -217,7 +219,9 @@ jobs:
       shell: bash
       run: |
         pip3 install "cyclonedx-python-lib>=5.0.0,<6"
-        conan config install https://github.com/conan-io/conan-extensions.git
+        git clone https://github.com/conan-io/conan-extensions.git /tmp/conan-ext
+        git -C /tmp/conan-ext checkout 0cfbf82d6f2d9dbb53baaa49d03eaa519abf8043
+        conan config install /tmp/conan-ext
         SBOM="${{ github.workspace }}/mtconnect-agent-${{ github.ref_name }}-${{ matrix.arch }}.cdx.json"
         conan sbom:cyclonedx . -pr conan/profiles/gcc -o "&:shared=${{ matrix.shared }}" --format 1.4_json --out-file "$SBOM"
         test -s "$SBOM" || { echo "SBOM missing or empty: $SBOM"; exit 1; }

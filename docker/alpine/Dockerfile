@@ -103,7 +103,9 @@ RUN  if [ -z "$WITH_TESTS" ] || [ "$WITH_TESTS" = "false" ]; then \
 # profile used for the build. Fails the build if the SBOM is empty.
 RUN  . /python/conan/bin/activate \
   && pip install 'cyclonedx-python-lib>=5.0.0,<6' \
-  && conan config install https://github.com/conan-io/conan-extensions.git \
+  && git clone https://github.com/conan-io/conan-extensions.git /tmp/conan-ext \
+  && git -C /tmp/conan-ext checkout 0cfbf82d6f2d9dbb53baaa49d03eaa519abf8043 \
+  && conan config install /tmp/conan-ext \
   && conan sbom:cyclonedx cppagent -pr "$CONAN_PROFILE" -o agent_prefix=mtc -o "with_ruby=$WITH_RUBY" --format 1.4_json --out-file /root/agent.cdx.json \
   && test -s /root/agent.cdx.json
 

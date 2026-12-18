@@ -21,7 +21,7 @@ The agent is distributed as source, a GitHub release (Windows `.zip`, Linux `.de
 - **Non-goal:** SECURITY.md content and the operator hardening guide (PR B / PR C).
 - **Non-goal:** keyless signing with cosign/sigstore. GitHub attestations were chosen explicitly (see Approaches).
 - **Anti-goal:** introducing a build step that can silently fail-open — SBOM/attestation steps on a tagged release must fail the release if they cannot produce their output, not skip quietly.
-- **Anti-goal:** blocking normal PR CI on newly-discovered upstream CVEs in a way that halts unrelated development — OSV findings should be visible (and gate releases) without wedging every PR. (Exact gating left to the builder; see Open questions.)
+- **Anti-goal:** blocking normal PR CI on newly-discovered upstream CVEs in a way that halts unrelated development — OSV findings should be visible on PRs and on release tags, with the draft release + manual publish as the human gate, without wedging every PR. (Exact gating left to the builder; see Open questions.)
 
 ## Constraints
 

@@ -105,7 +105,7 @@ jobs:
       - name: Extract CycloneDX SBOM from image
         if: ${{ matrix.name == 'agent' }}
         run: |
-          cid=$(docker create "${{ secrets.DOCKERHUB_USERNAME }}/${{ matrix.name }}:${{ env.VERSION }}")
+          cid=$(docker create --platform linux/amd64 "${{ secrets.DOCKERHUB_USERNAME }}/${{ matrix.name }}:${{ env.VERSION }}")
           docker cp "$cid:/usr/share/mtconnect/agent.cdx.json" agent.cdx.json
           docker rm "$cid"
           test -s agent.cdx.json

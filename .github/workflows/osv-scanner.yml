@@ -5,7 +5,10 @@
 # - pull_request: advisory. osv-scanner-reusable-pr scans the PR diff and only
 #   flags vulnerabilities the PR *introduces*, so a newly-disclosed CVE in an
 #   existing dependency never wedges an unrelated PR.
-# - schedule / tag push: gating. osv-scanner-reusable fails on any known vuln.
+# - schedule / tag push: osv-scanner-reusable fails on any known vuln. This is a
+#   visible required check, not a hard release block — build.yml publishes a DRAFT
+#   release in a separate workflow, so a red OSV check is seen before a maintainer
+#   manually publishes (draft + manual publish is the human gate).
 # - lock-fresh (PR): ensures conan.lock still matches conanfile.py.
 
 name: OSV-Scanner
@@ -34,7 +37,7 @@ jobs:
         --lockfile=./conan.lock
 
   scan:
-    name: OSV scan (gating)
+    name: OSV scan (schedule/tag)
     if: ${{ github.event_name != 'pull_request' }}
     permissions:
       actions: read
