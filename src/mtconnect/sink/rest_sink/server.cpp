@@ -323,10 +323,14 @@ namespace mtconnect::sink::rest_sink {
           {
             AutoJsonObject<T> obj(writer, "content");
             {
-              AutoJsonObject<T> obj(writer, "text/plain");
+              const auto& binaryType = routing.getBinaryResponseType();
+              AutoJsonObject<T> obj(writer, binaryType ? binaryType->c_str() : "text/plain");
               {
                 AutoJsonObject<T> obj(writer, "schema");
-                obj.AddPairs("type", "object");
+                if (binaryType)
+                  obj.AddPairs("type", "string", "format", "binary");
+                else
+                  obj.AddPairs("type", "object");
               }
             }
           }

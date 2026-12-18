@@ -706,6 +706,29 @@ TEST_F(HttpServerTest, additional_header_fields)
   ASSERT_EQ("https://foo.example", f2->second);
 }
 
+TEST_F(HttpServerTest, should_send_binary_attachment_with_exact_content_length)
+{
+  const auto bytes = "PK\x03\x04\0\xff\0"s;
+  const auto disposition = "attachment; filename=\"capture.mep\""s;
+  auto download = [&](SessionPtr session, RequestPtr) {
+    auto response = make_unique<Response>(status::ok, bytes, "application/zip");
+    response->m_fields.emplace_back("Content-Disposition", disposition);
+    session->writeResponse(std::move(response));
+    return true;
+  };
+  m_server->addRouting({http::verb::get, "/current/mep", download});
+
+  start();
+  startClient();
+  m_client->spawnRequest(http::verb::get, "/current/mep");
+  ASSERT_TRUE(m_client->m_done);
+  EXPECT_EQ(200, m_client->m_status);
+  EXPECT_EQ("application/zip", m_client->m_contentType);
+  EXPECT_EQ(disposition, m_client->m_fields["Content-Disposition"]);
+  EXPECT_EQ(to_string(bytes.size()), m_client->m_fields["Content-Length"]);
+  EXPECT_EQ(bytes, m_client->m_result);
+}
+
 TEST_F(HttpServerTest, options_returns_allowed_methods_for_get_only_path)
 {
   auto handler = [&](SessionPtr session, RequestPtr request) -> bool {

@@ -22,12 +22,19 @@
 #include <gtest/gtest.h>
 // Keep this comment to keep gtest.h above. (clang-format off/on is not working here!)
 
+#include <algorithm>
 #include <chrono>
+#include <format>
 #include <iostream>
 #include <map>
+#include <openssl/sha.h>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
+#include <unordered_map>
+
+#define MINIZ_NO_ZLIB_COMPATIBLE_NAMES
+#include <miniz.h>
 
 #include "agent_test_helper.hpp"
 #include "mtconnect/agent.hpp"
@@ -2847,4 +2854,328 @@ TEST_F(AgentTest, source_failed_removes_source_and_keeps_running_when_others_rem
 
   EXPECT_FALSE(agent->findSource(id1));
   EXPECT_TRUE(agent->findSource(id2));
+}
+
+class AgentMepTest : public AgentTest
+{
+protected:
+  static string sha256(const string& bytes)
+  {
+    unsigned char digest[SHA256_DIGEST_LENGTH];
+    SHA256(reinterpret_cast<const unsigned char*>(bytes.data()), bytes.size(), digest);
+    string hash;
+    for (auto byte : digest)
+      hash += std::format("{:02x}", byte);
+    return hash;
+  }
+
+  // Verify the bytes from the registered route, including every entry and the package hash.
+  void download(const char* path, const QueryMap& query = {}, bool partial = false)
+  {
+    using nlohmann::json;
+    m_agentTestHelper->makeRequest(__FILE__, __LINE__, boost::beast::http::verb::get, "", query,
+                                   path, "application/zip");
+    auto session = m_agentTestHelper->session();
+    ASSERT_EQ(status::ok, session->m_code);
+    ASSERT_EQ("application/zip", session->m_mimeType);
+    const auto& fields = session->m_fields;
+    auto disposition = find_if(fields.begin(), fields.end(),
+                               [](const auto& f) { return f.first == "Content-Disposition"; });
+    ASSERT_NE(fields.end(), disposition);
+    EXPECT_TRUE(disposition->second.starts_with("attachment"));
+    EXPECT_NE(string::npos, disposition->second.find(".mep"));
+    EXPECT_EQ(partial, disposition->second.find("-partial.mep") != string::npos);
+
+    mz_zip_archive zip {};
+    const auto& body = session->m_body;
+    ASSERT_TRUE(mz_zip_reader_init_mem(&zip, body.data(), body.size(), 0));
+    unique_ptr<mz_zip_archive, decltype(&mz_zip_reader_end)> cleanup(&zip, mz_zip_reader_end);
+    m_files.clear();
+    for (mz_uint i = 0; i < mz_zip_reader_get_num_files(&zip); ++i)
+    {
+      mz_zip_archive_file_stat entry {};
+      ASSERT_TRUE(mz_zip_reader_file_stat(&zip, i, &entry));
+      ASSERT_FALSE(m_files.contains(entry.m_filename));
+      auto& content = m_files[entry.m_filename];
+      content.resize(static_cast<size_t>(entry.m_uncomp_size));
+      ASSERT_TRUE(mz_zip_reader_extract_to_mem(&zip, i, content.data(), content.size(), 0));
+    }
+
+    auto integrity = json::parse(m_files.at("integrity.json"));
+    ASSERT_EQ("SHA-256", integrity.at("hashAlgorithm"));
+    ASSERT_EQ(m_files.size() - 1, integrity.at("files").size());
+    map<string, string> hashes;
+    for (const auto& file : integrity.at("files"))
+    {
+      auto name = file.at("path").get<string>();
+      ASSERT_NE("integrity.json", name);
+      ASSERT_TRUE(hashes.emplace(name, sha256(m_files.at(name))).second);
+      EXPECT_EQ(hashes.at(name), file.at("hash").get<string>());
+    }
+    string material;
+    for (const auto& [name, hash] : hashes)
+      material += (material.empty() ? "" : "\n") + name + ":" + hash;
+    EXPECT_EQ(sha256(material), integrity.at("packageHash").at("value").get<string>());
+
+    auto manifest = json::parse(m_files.at("manifest.json"));
+    EXPECT_EQ("TIP", manifest.at("packageType"));
+    EXPECT_EQ("MTConnect-Exchange-Package", manifest.at("profile"));
+    EXPECT_EQ("1.0", manifest.at("profileVersion"));
+    m_context = manifest.at("contexts").at(0);
+    auto verifyHash = [&](const json& document) {
+      EXPECT_EQ(hashes.at(document.at("path").get<string>()), document.at("hash").get<string>());
+    };
+    verifyHash(m_context.at("deviceModel"));
+    const auto& streams = m_context.at("streams");
+    for (const auto& document : streams.at("documents"))
+    {
+      verifyHash(document);
+      EXPECT_EQ(streams.at("isComplete"), document.at("isComplete"));
+    }
+    if (m_context.contains("assets"))
+      for (const auto& document : m_context.at("assets").at("documents"))
+        verifyHash(document);
+    m_details = json::parse(m_files.at("provenance.json")).at("events").at(0).at("details");
+    EXPECT_EQ(partial ? "partial" : "complete", m_details.at("status"));
+  }
+
+  const string& xml(const nlohmann::json& document)
+  {
+    return m_files.at(document.at("path").get<string>());
+  }
+
+  const string& stream() { return xml(m_context.at("streams").at("documents").at(0)); }
+
+  map<string, string> m_files;
+  nlohmann::json m_context, m_details;
+};
+
+TEST_F(AgentMepTest, should_reconstruct_current_after_checkpoint_rollover)
+{
+  auto agent = m_agentTestHelper->getAgent();
+  auto& buffer = agent->getCircularBuffer();
+  auto line = agent->getDataItemForDevice("LinuxCNC", "line");
+  // The 256-slot buffer retains 11 multiples of 25 here, but only 10 checkpoints.
+  const auto interval = buffer.getCheckpointFreq();
+  const auto at = (buffer.getSequence() / interval + 1) * interval;
+  const auto last = at + buffer.getCheckpointCount() * interval;
+  for (auto seq = buffer.getSequence(); seq <= last; ++seq)
+    ASSERT_EQ(seq, m_agentTestHelper->m_loopback->receive(line, to_string(seq)));
+
+  for (auto sequence : {at, at + 1, at + interval, last})
+  {
+    QueryMap query {{"at", to_string(sequence)}};
+    {
+      PARSE_XML_RESPONSE_QUERY("/current", query);
+      ASSERT_XML_PATH_EQUAL(doc, "//m:DeviceStream//m:Line", to_string(sequence).c_str());
+    }
+    ASSERT_NO_FATAL_FAILURE(download("/current/mep", query));
+    PARSE_XML(stream());
+    XmlDocFreer cleanup(doc);
+    ASSERT_XML_PATH_EQUAL(doc, "//m:DeviceStream//m:Line", to_string(sequence).c_str());
+  }
+}
+
+TEST_F(AgentMepTest, should_export_current_state_and_active_conditions_at_a_sequence)
+{
+  addAdapter();
+  auto adapter = m_agentTestHelper->m_adapter;
+  adapter->processData("2021-02-01T12:00:00Z|lp|FAULT|101|||first");
+  adapter->processData("2021-02-01T12:00:01Z|lp|FAULT|102|||second");
+  auto at = m_agentTestHelper->getAgent()->getCircularBuffer().getSequence() - 1;
+  adapter->processData("2021-02-01T12:00:02Z|lp|NORMAL||||");
+
+  ASSERT_NO_FATAL_FAILURE(download("/current/mep"));
+  ASSERT_FALSE(m_context.contains("assets"));
+  {
+    PARSE_XML(stream());
+    XmlDocFreer cleanup(doc);
+    ASSERT_XML_PATH_COUNT(doc, "//m:Normal[@dataItemId='lp']", 1);
+  }
+
+  ASSERT_NO_FATAL_FAILURE(download("/LinuxCNC/current/mep", {{"at", to_string(at)}}));
+  EXPECT_EQ(at, m_details.at("request").at("at"));
+  EXPECT_EQ(true, m_context.at("streams").at("isComplete"));
+  PARSE_XML(stream());
+  XmlDocFreer cleanup(doc);
+  ASSERT_XML_PATH_COUNT(doc, "//m:Fault[@dataItemId='lp']", 2);
+}
+
+TEST_F(AgentMepTest, should_export_the_retained_sample_with_independent_inclusive_bounds)
+{
+  auto agent =
+      m_agentTestHelper->createAgent("/samples/test_config.xml", 13, 4, "1.3", 25, false, false);
+  auto line = agent->getDataItemForDevice("LinuxCNC", "line");
+  const uint64_t first = (1ULL << 53) + 1;
+  const auto last = first + 4096;  // One observation beyond the first Sample document.
+  agent->getCircularBuffer().setSequence(first);
+  for (auto seq = first; seq <= last; ++seq)
+    m_agentTestHelper->m_loopback->receive(line, to_string(seq));
+  auto bound = to_string(first + 10);
+  auto check = [&](const QueryMap& query, uint64_t from, uint64_t to) {
+    ASSERT_NO_FATAL_FAILURE(download("/sample/mep", query));
+    auto& streams = m_context.at("streams");
+    EXPECT_EQ(from, streams.at("sequenceRange").at("from"));
+    EXPECT_EQ(to, streams.at("sequenceRange").at("to"));
+    EXPECT_EQ(true, streams.at("isComplete"));
+    auto next = from;
+    for (const auto& document : streams.at("documents"))
+    {
+      const auto& range = document.at("sequenceRange");
+      ASSERT_EQ(next, range.at("from"));
+      const auto end = range.at("to").get<uint64_t>();
+      PARSE_XML(xml(document));
+      XmlDocFreer cleanup(doc);
+      ASSERT_XML_PATH_COUNT(doc, "//m:Line", static_cast<int>(end - next + 1));
+      ASSERT_XML_PATH_EQUAL(doc, "//m:Line[1]@sequence", to_string(next).c_str());
+      ASSERT_XML_PATH_EQUAL(doc, "//m:Line[last()]@sequence", to_string(end).c_str());
+      next = end + 1;
+      ASSERT_XML_PATH_EQUAL(doc, "//m:Header@nextSequence", to_string(next).c_str());
+    }
+    EXPECT_EQ(to + 1, next);
+  };
+  check({}, first, last);
+  check({{"from", bound}}, first + 10, last);
+  check({{"to", bound}}, first, first + 10);
+  check({{"from", bound}, {"to", bound}}, first + 10, first + 10);
+}
+
+TEST_F(AgentMepTest, should_preserve_probe_and_complete_sparse_or_empty_selections)
+{
+  auto agent = m_agentTestHelper->createAgent("/samples/two_devices.xml");
+  auto source = m_agentTestHelper->m_loopback;
+  auto exec = agent->getDataItemForDevice("Device1", "exec");
+  auto first = source->receive(exec, "READY");
+  auto other = agent->getDataItemForDevice("Device2", "exec");
+  auto second = source->receive(other, "READY");
+  source->receive(exec, "ACTIVE");
+  // Losing an unrelated DataItem must not interrupt the selected device's capture.
+  unordered_map<string, WeakDataItemPtr> removed {{other->getId(), {}}};
+  agent->getCircularBuffer().getFromBuffer(second)->updateDataItem(removed);
+  QueryMap query {{"from", to_string(first)}, {"path", "//DataItem[@type='EXECUTION']"}};
+  ASSERT_NO_FATAL_FAILURE(download("/device-1/sample/mep", query));
+  EXPECT_EQ(true, m_context.at("streams").at("isComplete"));
+  EXPECT_EQ(query.at("path"), m_details.at("request").at("path").get<string>());
+  {
+    PARSE_XML(xml(m_context.at("deviceModel")));
+    XmlDocFreer cleanup(doc);
+    ASSERT_XML_PATH_COUNT(doc, "//m:Device", 1);
+    ASSERT_XML_PATH_EQUAL(doc, "//m:Device@uuid", "device-1");
+  }
+  {
+    PARSE_XML(stream());
+    XmlDocFreer cleanup(doc);
+    ASSERT_XML_PATH_COUNT(doc, "//m:Execution", 2);
+    ASSERT_XML_PATH_EQUAL(doc, "//m:Execution[2]@sequence", to_string(first + 2).c_str());
+  }
+  // The same missing observation is part of the agent-wide selection.
+  ASSERT_NO_FATAL_FAILURE(download("/sample/mep", query, true));
+  EXPECT_EQ(false, m_context.at("streams").at("isComplete"));
+  EXPECT_EQ(first, m_details.at("capturedRange").at("to"));
+  EXPECT_EQ(second, m_details.at("uncapturedRange").at("from"));
+
+  query["path"] = "//DataItem[@type='CONTROLLER_MODE']";
+  ASSERT_NO_FATAL_FAILURE(download("/sample/mep", query));
+  EXPECT_EQ(true, m_context.at("streams").at("isComplete"));
+  {
+    PARSE_XML(stream());
+    XmlDocFreer cleanup(doc);
+    ASSERT_XML_PATH_COUNT(doc, "//m:DeviceStream", 0);
+  }
+  PARSE_XML(xml(m_context.at("deviceModel")));
+  XmlDocFreer cleanup(doc);
+  ASSERT_XML_PATH_COUNT(doc, "//m:Device", 2);
+}
+
+TEST_F(AgentMepTest, should_include_all_retained_assets_for_the_selected_device_only_on_request)
+{
+  auto agent = m_agentTestHelper->createAgent("/samples/two_devices.xml", 8, 110);
+  QueryMap query {{"includeAssets", "true"}, {"path", "//DataItem[@type='EXECUTION']"}};
+  ASSERT_NO_FATAL_FAILURE(download("/current/mep", query));
+  EXPECT_EQ(0, m_context.at("assets").at("documents").at(0).at("assetCount"));
+  entity::ErrorList errors;
+  for (int i = 0; i < 102; ++i)
+  {
+    auto device = agent->getDeviceByName(i == 101 ? "Device2" : "Device1");
+    ASSERT_TRUE(m_agentTestHelper->m_loopback->receiveAsset(
+        device, "<FakeAsset assetId='P" + to_string(i) + "'>TEST</FakeAsset>", nullopt, nullopt,
+        nullopt, errors));
+  }
+  m_agentTestHelper->m_loopback->removeAsset("device-1", "P1");
+  ASSERT_NO_FATAL_FAILURE(download("/Device1/sample/mep", query));
+  auto& assets = m_context.at("assets");
+  ASSERT_EQ(1, assets.at("count"));
+  auto& snapshot = assets.at("documents").at(0);
+  EXPECT_EQ("snapshot", snapshot.at("documentType"));
+  EXPECT_EQ(101, snapshot.at("assetCount"));
+  PARSE_XML(xml(snapshot));
+  XmlDocFreer cleanup(doc);
+  ASSERT_XML_PATH_COUNT(doc, "//m:Assets/*", 101);
+  ASSERT_XML_PATH_EQUAL(doc, "//m:FakeAsset[@assetId='P1']@removed", "true");
+  ASSERT_XML_PATH_COUNT(doc, "//m:FakeAsset[@assetId='P101']", 0);
+}
+
+TEST_F(AgentMepTest, should_return_a_partial_probe_when_an_observation_loses_its_data_item)
+{
+  auto& buffer = m_agentTestHelper->getAgent()->getCircularBuffer();
+  auto first = buffer.getFirstSequence();
+  auto observation = buffer.getFromBuffer(first);
+  unordered_map<string, WeakDataItemPtr> removed {{observation->getDataItem()->getId(), {}}};
+  observation->updateDataItem(removed);
+  ASSERT_TRUE(observation->isOrphan());
+  ASSERT_NO_FATAL_FAILURE(download("/sample/mep", {{"to", to_string(first)}}, true));
+  EXPECT_EQ(false, m_context.at("streams").at("isComplete"));
+  EXPECT_TRUE(m_context.at("streams").at("documents").empty());
+  EXPECT_FALSE(m_details.at("reason").is_null());
+  PARSE_XML(xml(m_context.at("deviceModel")));
+  XmlDocFreer cleanup(doc);
+  ASSERT_XML_PATH_EQUAL(doc, "//m:Device@name", "LinuxCNC");
+}
+
+TEST_F(AgentTest, should_return_mtconnect_errors_for_invalid_mep_requests)
+{
+  auto check = [&](const char* path, const QueryMap& query, const char* error,
+                   status code = status::bad_request) {
+    PARSE_XML_RESPONSE_QUERY(path, query);
+    ASSERT_EQ(code, m_agentTestHelper->session()->m_code);
+    ASSERT_XML_PATH_EQUAL(doc, "//m:Error@errorCode", error);
+  };
+  auto next = to_string(m_agentTestHelper->getAgent()->getCircularBuffer().getSequence());
+  check("/sample/mep", {{"from", "0"}}, "OUT_OF_RANGE");
+  check("/sample/mep", {{"to", next}}, "OUT_OF_RANGE");
+  check("/sample/mep", {{"from", "2"}, {"to", "1"}}, "OUT_OF_RANGE");
+  check("/current/mep", {{"at", next}}, "OUT_OF_RANGE");
+  check("/sample/mep", {{"count", "1"}}, "INVALID_QUERY_PARAMETER");
+  check("/sample/mep", {{"from", "1x"}}, "INVALID_PARAMETER_VALUE");
+  check("/current/mep", {{"includeAssets", "bad"}}, "INVALID_PARAMETER_VALUE");
+  check("/current/mep", {{"path", "//Missing"}}, "INVALID_XPATH");
+  check("/Missing/sample/mep", {}, "NO_DEVICE", status::not_found);
+
+  m_agentTestHelper->createAgent("/samples/test_config.xml", 8, 4, "2.6");
+  QueryMap query {{"to", "18446744073709551616"}};
+  PARSE_XML_RESPONSE_QUERY("/sample/mep", query);
+  ASSERT_EQ(status::bad_request, m_agentTestHelper->session()->m_code);
+  ASSERT_XML_PATH_EQUAL(doc, "//m:OutOfRange@errorCode", "OUT_OF_RANGE");
+  ASSERT_XML_PATH_EQUAL(doc, "//m:OutOfRange/m:QueryParameter/m:Value", query.at("to").c_str());
+}
+
+TEST_F(AgentTest, should_document_all_mep_downloads_in_swagger)
+{
+  PARSE_JSON_RESPONSE("/swagger");
+  const auto& current = doc.at("paths").at("/current").at("get");
+  const auto& ordinary = current.at("responses").at("200").at("content");
+  EXPECT_EQ("object", ordinary.at("text/plain").at("schema").at("type"));
+  for (auto path : {"/current/mep", "/sample/mep", "/{device}/current/mep", "/{device}/sample/mep"})
+  {
+    const auto& get = doc.at("paths").at(path).at("get");
+    const auto& content = get.at("responses").at("200").at("content");
+    const auto& schema = content.at("application/zip").at("schema");
+    EXPECT_EQ("string", schema.at("type"));
+    EXPECT_EQ("binary", schema.at("format"));
+    const auto& parameters = get.at("parameters");
+    auto assets = find_if(parameters.begin(), parameters.end(),
+                          [](const auto& p) { return p.at("name") == "includeAssets"; });
+    ASSERT_NE(parameters.end(), assets);
+    EXPECT_EQ(false, assets->at("schema").at("default"));
+  }
 }

@@ -17,9 +17,11 @@
 
 #include "rest_service.hpp"
 
+#include <format>
 #include <regex>
 
 #include "error.hpp"
+#include "mep.hpp"
 #include "mtconnect/configuration/config_options.hpp"
 #include "mtconnect/entity/xml_parser.hpp"
 #include "mtconnect/pipeline/shdr_token_mapper.hpp"
@@ -155,6 +157,8 @@ namespace mtconnect {
            {"device", QUERY, "Device UUID or name"},
            {"assetIds", PATH, "Semi-colon (;) separated list of assetIds"},
            {"removed", QUERY, "Boolean indicating if removed assets are included in results"},
+           {"includeAssets", QUERY,
+            "Include all retained Assets in scope at export time, including removed records"},
            {"type", QUERY, "Only include assets of type `type` in the results"},
            {"count", QUERY, "Maximum number of entities to include in results"},
            {"assetId", QUERY, "An assetId to select"},
@@ -174,6 +178,7 @@ namespace mtconnect {
 
       createCurrentRoutings();
       createSampleRoutings();
+      createMepRoutings();
       createAssetRoutings();
       createProbeRoutings();
       createPutObservationRoutings();
@@ -923,6 +928,54 @@ namespace mtconnect {
           .command("cancel");
     }
 
+    void RestService::createMepRoutings()
+    {
+      auto handler = [this](bool sample) {
+        return [this, sample](SessionPtr session, RequestPtr request) {
+          request->m_request = "MTConnectStreams";
+          ResponsePtr response;
+          try
+          {
+            response = mepRequest(request, sample);
+          }
+          catch (const exception& e)
+          {
+            LOG(error) << "Cannot create MEP: " << e.what();
+            throw RestError(Error::make(Error::ErrorCode::INTERNAL_ERROR,
+                                        "Cannot create MTConnect Exchange Package"),
+                            request->m_accepts, status::internal_server_error);
+          }
+          respond(session, std::move(response), request->m_requestId);
+          return true;
+        };
+      };
+
+      const string common = "path={string}&includeAssets={bool:false}";
+      const string details =
+          " The device name or UUID limits all documents. XPath filters observations only. "
+          "A partial capture has a -partial.mep filename and details in provenance.json.";
+      for (const string prefix : {"/", "/{device}/"})
+      {
+        m_server
+            ->addRouting({boost::beast::http::verb::get,
+                          prefix + "current/mep?at={unsigned_integer}&" + common, handler(false)})
+            .document("Download a Current MTConnect Exchange Package",
+                      "Snapshot at the latest sequence or a retained sequence specified by `at`." +
+                          details)
+            .binaryResponse("application/zip");
+        m_server
+            ->addRouting(
+                {boost::beast::http::verb::get,
+                 prefix + "sample/mep?from={unsigned_integer}&to={unsigned_integer}&" + common,
+                 handler(true)})
+            .document("Download a Sample MTConnect Exchange Package",
+                      "Inclusive range from `from` (default first retained sequence) through `to` "
+                      "(default last retained sequence) at capture start." +
+                          details)
+            .binaryResponse("application/zip");
+      }
+    }
+
     void RestService::createPutObservationRoutings()
     {
       using namespace rest_sink;
@@ -993,16 +1046,210 @@ namespace mtconnect {
         }
       }
 
-      auto counts = m_sinkContract->getAssetStorage()->getCountsByType();
+      // Snapshot the header fields without holding either lock while printing the model.
+      auto& buffer = m_sinkContract->getCircularBuffer();
+      SequenceNumber_t next;
+      {
+        lock_guard lock(buffer);
+        next = buffer.getSequence();
+      }
+      auto storage = m_sinkContract->getAssetStorage();
+      AssetStorage::TypeCount counts;
+      uint32_t assetCount;
+      {
+        lock_guard lock(*storage);
+        counts = storage->getCountsByType();
+        assetCount = uint32_t(storage->getCount());
+      }
 
       return make_unique<Response>(
           rest_sink::status::ok,
-          printer->printProbe(m_instanceId, m_sinkContract->getCircularBuffer().getBufferSize(),
-                              m_sinkContract->getCircularBuffer().getSequence(),
-                              uint32_t(m_sinkContract->getAssetStorage()->getMaxAssets()),
-                              uint32_t(m_sinkContract->getAssetStorage()->getCount()), deviceList,
-                              &counts, false, pretty, requestId),
+          printer->printProbe(m_instanceId, buffer.getBufferSize(), next,
+                              uint32_t(storage->getMaxAssets()), assetCount, deviceList, &counts,
+                              false, pretty, requestId),
           printer->mimeType());
+    }
+
+    ResponsePtr RestService::mepRequest(const RequestPtr& request, bool sample)
+    {
+      auto printer = m_sinkContract->getPrinter("xml");
+      MepCapture capture;
+      capture.m_sample = sample;
+      capture.m_includeAssets = *request->parameter<bool>("includeAssets");
+      capture.m_instanceId = m_instanceId;
+      capture.m_startedAt = getCurrentTime(GMT_UV_SEC);
+      capture.m_sender = printer->getSenderName();
+      capture.m_schemaVersion = printer->getSchemaVersion().value_or(m_schemaVersion);
+      capture.m_device = request->parameter<string>("device");
+      capture.m_path = request->parameter<string>("path");
+      capture.m_at = request->parameter<uint64_t>("at");
+      capture.m_from = request->parameter<uint64_t>("from");
+      capture.m_to = request->parameter<uint64_t>("to");
+
+      // Reject unsupported limits instead of silently downloading the entire buffer.
+      for (const auto& [name, value] : request->m_query)
+      {
+        if (!request->m_parameters.contains(name) || name == "device")
+          throw RestError(Error::make(Error::ErrorCode::INVALID_QUERY_PARAMETER,
+                                      "Unsupported MEP parameter '" + name + "'"),
+                          printer);
+        if ((name == "at" || name == "from" || name == "to") &&
+            value.find_first_not_of("0123456789") != string::npos)
+          throw RestError(InvalidParameterValue::make(name, value, "integer", "uint64",
+                                                      "Expected an unsigned sequence number"),
+                          printer);
+        if (name == "includeAssets" && value != "true" && value != "false" && value != "yes" &&
+            value != "no")
+          throw RestError(InvalidParameterValue::make(name, value, "boolean", "bool",
+                                                      "Expected a boolean for includeAssets"),
+                          printer);
+      }
+
+      const auto model = printer->getModelChangeTime();
+      DevicePtr device;
+      if (capture.m_device)
+        device = checkDevice(printer, *capture.m_device);
+      FilterSetOpt filter;
+      if (capture.m_path || device)
+      {
+        filter.emplace();
+        checkPath(printer, capture.m_path, device, *filter);
+        if (device)
+        {
+          // XPath references can resolve to DataItems outside the selected device.
+          const auto& items = device->getDeviceDataItems();
+          erase_if(*filter, [&](const auto& id) { return items.find(id) == items.end(); });
+          if (filter->empty())
+            throw RestError(Error::make(Error::ErrorCode::INVALID_XPATH,
+                                        "No DataItems matched on the selected device"),
+                            printer);
+        }
+      }
+
+      auto& buffer = m_sinkContract->getCircularBuffer();
+      ObservationList observations;
+      uint64_t first, next;
+      optional<uint64_t> missing;
+      string reason, assetError;
+      {
+        // Pin the selected observations across rollover, then release the buffer before
+        // printing or compressing any documents.
+        lock_guard<CircularBuffer> lock(buffer);
+        first = buffer.getFirstSequence();
+        next = buffer.getSequence();
+        capture.m_first = sample ? capture.m_from.value_or(first) : capture.m_at.value_or(next - 1);
+        capture.m_last = sample ? capture.m_to.value_or(next - 1) : capture.m_first;
+        if (first == next && !capture.m_at && !capture.m_from && !capture.m_to)
+          capture.m_first = capture.m_last = 0;
+        else
+        {
+          // Preserve oversized input as text. MEP and OutOfRange::make use signed integers.
+          if (capture.m_first > INT64_MAX || capture.m_last > INT64_MAX || first > INT64_MAX)
+          {
+            const string name = !sample ? "at" : capture.m_first > INT64_MAX ? "from" : "to";
+            auto parameter = QueryParameter::make({{"name", name}, {"Maximum", INT64_MAX}});
+            if (auto it = request->m_query.find(name); it != request->m_query.end())
+              parameter->setProperty("Value", it->second);
+            auto error = Error::make(Error::ErrorCode::OUT_OF_RANGE,
+                                     "MEP sequence numbers must fit in a signed 64-bit integer");
+            error->setProperty("QueryParameter", parameter);
+            throw RestError(error, printer);
+          }
+          const auto upper = min<uint64_t>(next, uint64_t(INT64_MAX) + 1);
+          checkRange(printer, capture.m_first, first - 1, upper, sample ? "from" : "at");
+          if (sample)
+          {
+            checkRange(printer, capture.m_last, capture.m_first - 1, upper, "to");
+            if (!filter)
+              observations.reserve(capture.m_last - capture.m_first + 1);
+            for (auto seq = capture.m_first; seq <= capture.m_last; ++seq)
+            {
+              auto obs = buffer.getFromBuffer(seq);
+              // The observation retains its ID even if the model no longer has the DataItem.
+              if (obs && filter && !filter->contains(obs->get<string>("dataItemId")))
+                continue;
+              if (!obs || obs->isOrphan())
+              {
+                missing = seq;
+                reason = "Observation missing or no longer associated with the device model";
+                break;
+              }
+              observations.emplace_back(std::move(obs));
+            }
+          }
+          else if (capture.m_at)
+            buffer.getCheckpointAt(*capture.m_at, filter)->getObservations(observations);
+          else
+            buffer.getLatest().getObservations(observations, filter);
+        }
+      }
+
+      auto probe = probeRequest(printer, capture.m_device);
+      if (probe->m_body.empty() || printer->getModelChangeTime() != model)
+        throw runtime_error("Cannot obtain a consistent Probe for the capture");
+      MepWriter writer(capture, probe->m_body);
+      probe.reset();
+
+      // Each Sample document is independently usable if a subsequent batch fails.
+      // Current remains a single snapshot, including all active condition chains.
+      constexpr size_t batchSize = 4096;
+      auto cursor = capture.m_first;
+      for (size_t start = 0; start < observations.size() || (start == 0 && !missing);)
+      {
+        const auto end = sample ? min(start + batchSize, observations.size()) : observations.size();
+        ObservationList batch(observations.begin() + start, observations.begin() + end);
+        const auto after = end < observations.size() ? batch.back()->getSequence() + 1
+                                                     : missing.value_or(capture.m_last + 1);
+        auto xml = printer->printSample(m_instanceId, buffer.getBufferSize(), sample ? after : next,
+                                        first, next - 1, batch);
+        if (xml.empty() || model != printer->getModelChangeTime())
+        {
+          reason = xml.empty() ? "Cannot serialize Streams" : "Device model changed during capture";
+          missing = cursor;
+          break;
+        }
+        // The XML printer groups observations by device and DataItem.
+        auto [low, high] = minmax_element(batch.begin(), batch.end(), [](auto& a, auto& b) {
+          return a->getSequence() < b->getSequence();
+        });
+        writer.addStream(xml, batch.empty() ? 0 : (*low)->getSequence(),
+                         batch.empty() ? 0 : (*high)->getSequence(), batch.size());
+        if (end == observations.size())
+          break;
+        cursor = after;
+        start = end;
+      }
+
+      if (capture.m_includeAssets)
+      {
+        auto storage = m_sinkContract->getAssetStorage();
+        AssetList assets;
+        string xml;
+        {
+          // Removal can mutate retained Asset objects in place.
+          lock_guard lock(*storage);
+          storage->getAssets(assets, storage->getMaxAssets(), false,
+                             device ? device->getUuid() : nullopt);
+          xml = printer->printAssets(m_instanceId, uint32_t(storage->getMaxAssets()),
+                                     uint32_t(storage->getCount()), assets);
+        }
+        if (xml.empty() || model != printer->getModelChangeTime())
+          assetError =
+              xml.empty() ? "Cannot serialize Assets" : "Device model changed during capture";
+        else
+          writer.addAssets(xml, assets.size());
+      }
+
+      auto response = make_unique<Response>();
+      response->m_body = writer.finish(reason, missing, assetError);
+      response->m_mimeType = "application/zip";
+      auto now = chrono::floor<chrono::seconds>(chrono::system_clock::now());
+      response->m_fields.emplace_back(
+          "Content-Disposition",
+          std::format("attachment; filename=\"mtconnect-{}-{:%Y%m%dT%H%M%SZ}{}.mep\"",
+                      sample ? "sample" : "current", now,
+                      reason.empty() && assetError.empty() ? "" : "-partial"));
+      return response;
     }
 
     ResponsePtr RestService::currentRequest(const Printer* printer,
@@ -1633,7 +1880,7 @@ namespace mtconnect {
 
       if (filter.empty())
       {
-        string msg = "The path could not be parsed. Invalid syntax: " + *path;
+        string msg = "The path could not be parsed. Invalid syntax: " + path.value_or("");
         auto error = Error::make(Error::ErrorCode::INVALID_XPATH, msg);
         throw RestError(error, printer);
       }

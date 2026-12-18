@@ -418,6 +418,50 @@ Shows buffered time series data.
 
 These outputs comply with the MTConnect schema and can be validated using standard tools.
 
+### /current/mep and /sample/mep
+
+Download an MTConnect Exchange Package (MEP 1.0) to inspect a snapshot or a range of
+observations offline. The agent returns a `.mep` ZIP attachment (`application/zip`) with
+Probe and Streams XML, a manifest, capture details and SHA-256 hashes.
+
+| GET request | Default capture | Optional sequence parameters |
+| --- | --- | --- |
+| `/current/mep` or `/{device}/current/mep` | Latest state, including all active conditions | `at` selects the state at a retained sequence. |
+| `/sample/mep` or `/{device}/sample/mep` | Entire retained buffer at the start of capture | `from` defaults to the first retained sequence and `to` defaults to the last. |
+
+Both Sample bounds are inclusive. Equal bounds select one sequence. The agent fixes
+the range when the capture starts. MEP sequence numbers must fit in a signed 64-bit
+integer. Use `from` and `to` to limit large downloads. The agent builds the ZIP in
+memory before sending it, which can delay other requests on a single worker.
+
+Use a device name or UUID to limit all documents to that device. On either route,
+`path` applies an XPath filter to observations only. Set `includeAssets=true` to include
+all retained Assets in scope, including removed records. The default is `false`.
+Probe and Assets reflect the model and inventory at export time, even with `at`.
+
+These examples save the agent's suggested filenames. The first downloads a snapshot
+of CNC1 with Assets. The second downloads execution observations across all devices.
+
+```sh
+curl -fJO "http://localhost:5000/CNC1/current/mep?includeAssets=true"
+curl -fJO -G --data-urlencode "path=//DataItem[@type='EXECUTION']" \
+  "http://localhost:5000/sample/mep?from=1200&to=1499"
+```
+
+A partial capture returns HTTP 200 with a filename ending in `-partial.mep`.
+`provenance.json` identifies missing data and the reason. The package may contain only
+Probe and metadata.
+
+In `manifest.json`, `streams.isComplete` tells you whether the agent captured every
+observation in the requested selection. A complete selection can have gaps from
+filtering or contain zero observations. An Asset failure leaves this flag unchanged.
+
+The agent returns an MTConnect error document for reversed or unavailable bounds
+(`400 OUT_OF_RANGE`), an invalid XPath or one that selects no DataItems
+(`400 INVALID_XPATH`), unsupported parameters such as `count`
+(`400 INVALID_QUERY_PARAMETER`), an unknown device (`404 NO_DEVICE`), or a failure
+to produce a valid Probe or ZIP archive (`500 INTERNAL_ERROR`).
+
 ---
 
 # Configuration Parameters
