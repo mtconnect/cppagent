@@ -1,0 +1,64 @@
+# Scans the Conan dependency graph (via conan.lock) for known vulnerabilities
+# with OSV-Scanner. Dependabot has no Conan ecosystem, so this is how the
+# C++ dependencies (boost, openssl, libxml2, …) are watched.
+#
+# - pull_request: advisory. osv-scanner-reusable-pr scans the PR diff and only
+#   flags vulnerabilities the PR *introduces*, so a newly-disclosed CVE in an
+#   existing dependency never wedges an unrelated PR.
+# - schedule / tag push: gating. osv-scanner-reusable fails on any known vuln.
+# - lock-fresh (PR): ensures conan.lock still matches conanfile.py.
+
+name: OSV-Scanner
+
+on:
+  pull_request:
+    branches: ["main"]
+  schedule:
+    - cron: "17 3 * * 1" # Mondays 03:17 UTC
+  push:
+    tags: ["v*.*.*"]
+
+permissions: {}
+
+jobs:
+  scan-pr:
+    name: OSV scan (PR, advisory)
+    if: ${{ github.event_name == 'pull_request' }}
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable-pr.yml@a2b667c3c1f146327c5e3ec33cc24173895ae77e # v2.8.0
+    with:
+      scan-args: |-
+        --lockfile=./conan.lock
+
+  scan:
+    name: OSV scan (gating)
+    if: ${{ github.event_name != 'pull_request' }}
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@a2b667c3c1f146327c5e3ec33cc24173895ae77e # v2.8.0
+    with:
+      scan-args: |-
+        --lockfile=./conan.lock
+
+  lock-fresh:
+    name: conan.lock freshness
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: windows-latest # vs64's include(default) resolves only where the default profile is MSVC
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Conan
+        uses: turtlebrowser/get-conan@c171f295f3f507360ee018736a6608731aa2109d # v1.2
+      - name: Detect default profile
+        shell: bash
+        run: conan profile detect -f
+      - name: Verify conan.lock matches conanfile.py
+        shell: bash
+        run: bash tools/ci/check-lock-fresh.sh
