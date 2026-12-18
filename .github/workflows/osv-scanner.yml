@@ -34,7 +34,7 @@ jobs:
     uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable-pr.yml@a2b667c3c1f146327c5e3ec33cc24173895ae77e # v2.8.0
     with:
       scan-args: |-
-        --lockfile=./conan.lock
+        --lockfile=./conan/conan.lock
 
   scan:
     name: OSV scan (schedule/tag)
@@ -46,7 +46,7 @@ jobs:
     uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@a2b667c3c1f146327c5e3ec33cc24173895ae77e # v2.8.0
     with:
       scan-args: |-
-        --lockfile=./conan.lock
+        --lockfile=./conan/conan.lock
 
   lock-fresh:
     name: conan.lock freshness

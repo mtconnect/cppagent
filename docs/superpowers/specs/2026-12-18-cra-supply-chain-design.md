@@ -59,7 +59,10 @@ A fresh reviewer read this doc against the workflows and Dockerfiles. Settled he
 
 - **Checksums:** per-artifact `.sha256` files in each producing job, not one aggregated `SHA256SUMS` — no extra cross-job aggregation, attestation stays where the file is built.
 - **macOS:** stays build-and-test only; PR A does not add macOS packaging. SBOM/attestation cover published artifacts only.
-- **conan.lock for OSV:** generate one lock from the `vs64` (Windows 64-bit) profile as the representative graph (maintainer's choice). Pinned versions in `conanfile.py` are identical across profiles, so one lock suffices for vulnerability detection even though the `docker`/`shared`/`ruby` graphs differ in package *set*. Lock generation is graph resolution only (no build); run it where the `vs64`/MSVC graph resolves if a Linux runner cannot.
+- **conan.lock for OSV:** generate one lock from the `vs64` (Windows 64-bit) profile as the representative graph (maintainer's choice). Lock generation is graph resolution only (no build); run it where the `vs64`/MSVC graph resolves if a Linux runner cannot.
+  - **Correction (2026-12-18, during execution):** two refinements the original ruling missed.
+    1. **The lock must NOT sit at the repo root.** Conan auto-applies a `conan.lock` found next to the `conanfile.py`, so a committed root lock pins *every* build to that one graph and fails any job whose graph differs — e.g. Boost pulls `libbacktrace/cci.20210118` on macOS/Linux/Docker but not on Windows, so a `vs64` root lock breaks all non-Windows jobs with `Requirement 'libbacktrace/...' not in lockfile`. The lock therefore lives at **`conan/conan.lock`** (OSV identifies it by basename regardless of directory) and the build is left to resolve freely, as it did before PR A.
+    2. **The graph is NOT profile-independent across OS.** Direct `requires()` in `conanfile.py` are unconditional, but transitive deps are not (`libbacktrace` above). So the `vs64` lock is faithful to the Windows artifact but *undercounts* the Linux `.deb`/Docker/Pi artifacts that actually ship `libbacktrace`. OSV coverage of those platform-only deps is a known gap of the `vs64` choice — revisit whether a `gcc`/Linux representative profile better matches the deployed artifacts.
 
 Resolved by the maintainer (2026-12-18):
 
