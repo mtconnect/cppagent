@@ -1,0 +1,92 @@
+# Scans the Conan dependency graph for known vulnerabilities with OSV-Scanner.
+# Dependabot has no Conan ecosystem, so this is how the C++ dependencies
+# (boost, openssl, libxml2, …) are watched.
+#
+# The graph is OS-dependent for transitive deps (e.g. Boost pulls libbacktrace
+# on Linux/macOS but not Windows), so two locks are committed and BOTH are
+# scanned: conan/locks/windows/conan.lock and conan/locks/linux/conan.lock.
+#
+# - pull_request: advisory. Scans the PR's locks with fail-on-vuln:false, so it
+#   reports findings (SARIF, in the Security tab) without ever failing the PR.
+#   The diff-based reusable-pr can't be used: it also scans the base branch,
+#   which has no lockfiles until this work merges, and errors on the missing file.
+# - schedule / tag push: osv-scanner-reusable fails on any known vuln. This is a
+#   visible required check, not a hard release block — build.yml publishes a DRAFT
+#   release in a separate workflow, so a red OSV check is seen before a maintainer
+#   manually publishes (draft + manual publish is the human gate).
+# - lock-fresh (PR): per-OS matrix ensuring each lock still matches conanfile.py.
+
+name: OSV-Scanner
+
+on:
+  pull_request:
+    branches: ["main"]
+  schedule:
+    - cron: "17 3 * * 1" # Mondays 03:17 UTC
+  push:
+    tags: ["v*.*.*"]
+
+permissions: {}
+
+jobs:
+  scan-pr:
+    name: OSV scan (PR, advisory)
+    if: ${{ github.event_name == 'pull_request' }}
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@a2b667c3c1f146327c5e3ec33cc24173895ae77e # v2.8.0
+    with:
+      scan-args: |-
+        --lockfile=./conan/locks/windows/conan.lock
+        --lockfile=./conan/locks/linux/conan.lock
+      fail-on-vuln: false
+
+  scan:
+    name: OSV scan (schedule/tag)
+    if: ${{ github.event_name != 'pull_request' }}
+    permissions:
+      actions: read
+      contents: read
+      security-events: write
+    uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@a2b667c3c1f146327c5e3ec33cc24173895ae77e # v2.8.0
+    with:
+      scan-args: |-
+        --lockfile=./conan/locks/windows/conan.lock
+        --lockfile=./conan/locks/linux/conan.lock
+
+  lock-fresh:
+    name: conan.lock freshness (${{ matrix.platform }})
+    if: ${{ github.event_name == 'pull_request' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Each profile's include(default) resolves only where the host default
+          # compiler matches, so run each lock on its own runner.
+          - platform: windows
+            os: windows-latest
+            profile: conan/profiles/vs64
+            lockfile: conan/locks/windows/conan.lock
+          - platform: linux
+            os: ubuntu-latest
+            profile: conan/profiles/gcc
+            lockfile: conan/locks/linux/conan.lock
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install Conan
+        uses: turtlebrowser/get-conan@c171f295f3f507360ee018736a6608731aa2109d # v1.2
+      - name: Detect default profile
+        shell: bash
+        run: conan profile detect -f
+      - name: Verify lock matches conanfile.py
+        shell: bash
+        env:
+          CONAN_LOCK_PROFILE: ${{ matrix.profile }}
+          CONAN_LOCK_FILE: ${{ matrix.lockfile }}
+        run: bash tools/ci/check-lock-fresh.sh

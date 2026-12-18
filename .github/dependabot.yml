@@ -1,0 +1,18 @@
+version: 2
+updates:
+  # Keep SHA-pinned GitHub Actions current (updates the pin and the "# vX.Y.Z"
+  # comment together). See tools/ci/check-action-pins.sh for the pin invariant.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+
+  # Base images in the published Dockerfiles.
+  - package-ecosystem: "docker"
+    directory: "/docker/alpine"
+    schedule:
+      interval: "weekly"
+  - package-ecosystem: "docker"
+    directory: "/demo"
+    schedule:
+      interval: "weekly"

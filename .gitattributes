@@ -1,0 +1,7 @@
+# Conan computes each recipe revision from the recipe's file content, so the
+# local recipe files under conan/ must check out byte-identical on every OS or
+# the committed lockfiles' recipe revisions won't match. GitHub's Windows
+# runners default to core.autocrlf=true, which would rewrite these to CRLF and
+# change the hash. Force LF so conan/locks/*/conan.lock stay valid everywhere.
+conan/** text eol=lf
+conanfile.py text eol=lf
