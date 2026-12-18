@@ -1,6 +1,10 @@
-# Scans the Conan dependency graph (via conan.lock) for known vulnerabilities
-# with OSV-Scanner. Dependabot has no Conan ecosystem, so this is how the
-# C++ dependencies (boost, openssl, libxml2, …) are watched.
+# Scans the Conan dependency graph for known vulnerabilities with OSV-Scanner.
+# Dependabot has no Conan ecosystem, so this is how the C++ dependencies
+# (boost, openssl, libxml2, …) are watched.
+#
+# The graph is OS-dependent for transitive deps (e.g. Boost pulls libbacktrace
+# on Linux/macOS but not Windows), so two locks are committed and BOTH are
+# scanned: conan/locks/windows/conan.lock and conan/locks/linux/conan.lock.
 #
 # - pull_request: advisory. osv-scanner-reusable-pr scans the PR diff and only
 #   flags vulnerabilities the PR *introduces*, so a newly-disclosed CVE in an
@@ -9,7 +13,7 @@
 #   visible required check, not a hard release block — build.yml publishes a DRAFT
 #   release in a separate workflow, so a red OSV check is seen before a maintainer
 #   manually publishes (draft + manual publish is the human gate).
-# - lock-fresh (PR): ensures conan.lock still matches conanfile.py.
+# - lock-fresh (PR): per-OS matrix ensuring each lock still matches conanfile.py.
 
 name: OSV-Scanner
 
@@ -34,7 +38,8 @@ jobs:
     uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable-pr.yml@a2b667c3c1f146327c5e3ec33cc24173895ae77e # v2.8.0
     with:
       scan-args: |-
-        --lockfile=./conan/conan.lock
+        --lockfile=./conan/locks/windows/conan.lock
+        --lockfile=./conan/locks/linux/conan.lock
 
   scan:
     name: OSV scan (schedule/tag)
@@ -46,12 +51,27 @@ jobs:
     uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@a2b667c3c1f146327c5e3ec33cc24173895ae77e # v2.8.0
     with:
       scan-args: |-
-        --lockfile=./conan/conan.lock
+        --lockfile=./conan/locks/windows/conan.lock
+        --lockfile=./conan/locks/linux/conan.lock
 
   lock-fresh:
-    name: conan.lock freshness
+    name: conan.lock freshness (${{ matrix.platform }})
     if: ${{ github.event_name == 'pull_request' }}
-    runs-on: windows-latest # vs64's include(default) resolves only where the default profile is MSVC
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Each profile's include(default) resolves only where the host default
+          # compiler matches, so run each lock on its own runner.
+          - platform: windows
+            os: windows-latest
+            profile: conan/profiles/vs64
+            lockfile: conan/locks/windows/conan.lock
+          - platform: linux
+            os: ubuntu-latest
+            profile: conan/profiles/gcc
+            lockfile: conan/locks/linux/conan.lock
+    runs-on: ${{ matrix.os }}
     permissions:
       contents: read
     steps:
@@ -62,6 +82,9 @@ jobs:
       - name: Detect default profile
         shell: bash
         run: conan profile detect -f
-      - name: Verify conan.lock matches conanfile.py
+      - name: Verify lock matches conanfile.py
         shell: bash
+        env:
+          CONAN_LOCK_PROFILE: ${{ matrix.profile }}
+          CONAN_LOCK_FILE: ${{ matrix.lockfile }}
         run: bash tools/ci/check-lock-fresh.sh

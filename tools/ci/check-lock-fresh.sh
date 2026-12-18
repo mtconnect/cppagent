@@ -1,21 +1,28 @@
 #!/usr/bin/env bash
-# CRA supply-chain guard: conan/conan.lock must stay in sync with conanfile.py
-# so the OSV scan sees the real dependency versions. Regenerate the lock from
-# the representative profile and fail if it differs from the committed one.
+# CRA supply-chain guard: a committed OSV lock must stay in sync with
+# conanfile.py so the OSV scan sees the real dependency versions. Regenerate
+# the lock from its profile and fail if it differs from the committed one.
 #
-# The lock lives at conan/conan.lock, NOT the repo root, on purpose: Conan
-# auto-applies a conan.lock found next to the conanfile, which would pin every
-# build to this one graph and break platforms whose graph differs (e.g. Boost
-# pulls libbacktrace on Linux/macOS but not Windows). This lock is for OSV only.
+# The locks live under conan/locks/<platform>/conan.lock, NOT the repo root:
+# Conan auto-applies a conan.lock found next to the conanfile, which would pin
+# every build to one graph and break platforms whose graph differs. These locks
+# are for OSV only. OSV identifies each by its basename (conan.lock).
 #
-# CI (Windows) uses conan/profiles/vs64. On a host whose default profile is not
-# MSVC (vs64 does include(default)), set CONAN_LOCK_PROFILE to an equivalent
-# MSVC/Windows profile. The resolved graph is the same for any Windows/MSVC
-# profile, so an equivalent one reproduces the real vs64 lock; a different OS
-# (e.g. gcc/Linux) would resolve a different graph.
+# The dependency graph is OS-dependent for transitive deps (e.g. Boost pulls
+# libbacktrace on Linux/macOS but not Windows), so one lock per target OS is
+# committed and each is verified against its own profile:
+#   CONAN_LOCK_PROFILE / CONAN_LOCK_FILE select which pair to check.
+#     windows: conan/profiles/vs64  -> conan/locks/windows/conan.lock
+#     linux:   conan/profiles/gcc   -> conan/locks/linux/conan.lock
+# Each profile's include(default) resolves only where the host default compiler
+# matches, so run each on the matching runner (vs64 on Windows, gcc on Linux).
+# The resolved graph is the same for any profile of that OS (settings other than
+# os do not change the package set), so an equivalent inline profile reproduces
+# the committed lock off-platform.
 set -euo pipefail
 
 profile="${CONAN_LOCK_PROFILE:-conan/profiles/vs64}"
+lockfile="${CONAN_LOCK_FILE:-conan/locks/windows/conan.lock}"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
@@ -27,8 +34,8 @@ conan lock create . -pr "$profile" --lockfile-out "$tmp/conan.lock" >/dev/null 2
 # is also all the OSV scan depends on.
 norm() { sed -E 's/%[0-9]+(\.[0-9]+)?//g' "$1"; }
 
-if ! diff -u <(norm conan/conan.lock) <(norm "$tmp/conan.lock"); then
-  echo "ERROR: conan/conan.lock is stale (dependency set changed). Regenerate with: conan lock create . -pr $profile --lockfile-out conan/conan.lock" >&2
+if ! diff -u <(norm "$lockfile") <(norm "$tmp/conan.lock"); then
+  echo "ERROR: $lockfile is stale (dependency set changed). Regenerate with: conan lock create . -pr $profile --lockfile-out $lockfile" >&2
   exit 1
 fi
-echo "OK: conan/conan.lock matches the $profile dependency graph."
+echo "OK: $lockfile matches the $profile dependency graph."

@@ -62,7 +62,11 @@ A fresh reviewer read this doc against the workflows and Dockerfiles. Settled he
 - **conan.lock for OSV:** generate one lock from the `vs64` (Windows 64-bit) profile as the representative graph (maintainer's choice). Lock generation is graph resolution only (no build); run it where the `vs64`/MSVC graph resolves if a Linux runner cannot.
   - **Correction (2026-12-18, during execution):** two refinements the original ruling missed.
     1. **The lock must NOT sit at the repo root.** Conan auto-applies a `conan.lock` found next to the `conanfile.py`, so a committed root lock pins *every* build to that one graph and fails any job whose graph differs — e.g. Boost pulls `libbacktrace/cci.20210118` on macOS/Linux/Docker but not on Windows, so a `vs64` root lock breaks all non-Windows jobs with `Requirement 'libbacktrace/...' not in lockfile`. The lock therefore lives at **`conan/conan.lock`** (OSV identifies it by basename regardless of directory) and the build is left to resolve freely, as it did before PR A.
-    2. **The graph is NOT profile-independent across OS.** Direct `requires()` in `conanfile.py` are unconditional, but transitive deps are not (`libbacktrace` above). So the `vs64` lock is faithful to the Windows artifact but *undercounts* the Linux `.deb`/Docker/Pi artifacts that actually ship `libbacktrace`. OSV coverage of those platform-only deps is a known gap of the `vs64` choice — revisit whether a `gcc`/Linux representative profile better matches the deployed artifacts.
+    2. **The graph is NOT profile-independent across OS.** Direct `requires()` in `conanfile.py` are unconditional, but transitive deps are not (`libbacktrace` above). So the `vs64` lock is faithful to the Windows artifact but *undercounts* the Linux `.deb`/Docker/Pi artifacts that actually ship `libbacktrace`.
+  - **Resolution (2026-12-18, maintainer):** commit and scan **two** locks, one per target OS, rather than pick a single representative profile:
+    - `conan/locks/windows/conan.lock` (profile `vs64`, 15 packages)
+    - `conan/locks/linux/conan.lock` (profile `gcc`, 16 packages — adds `libbacktrace/cci.20210118`)
+    They differ by exactly that one package today. OSV's `scan` and `scan-pr` jobs pass `--lockfile` for both; `lock-fresh` runs a per-OS matrix (vs64 on `windows-latest`, gcc on `ubuntu-latest`) because each profile's `include(default)` resolves only where the host default compiler matches. `check-lock-fresh.sh` takes `CONAN_LOCK_PROFILE` + `CONAN_LOCK_FILE` to verify either.
 
 Resolved by the maintainer (2026-12-18):
 
