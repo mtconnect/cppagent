@@ -6,9 +6,10 @@
 # on Linux/macOS but not Windows), so two locks are committed and BOTH are
 # scanned: conan/locks/windows/conan.lock and conan/locks/linux/conan.lock.
 #
-# - pull_request: advisory. osv-scanner-reusable-pr scans the PR diff and only
-#   flags vulnerabilities the PR *introduces*, so a newly-disclosed CVE in an
-#   existing dependency never wedges an unrelated PR.
+# - pull_request: advisory. Scans the PR's locks with fail-on-vuln:false, so it
+#   reports findings (SARIF, in the Security tab) without ever failing the PR.
+#   The diff-based reusable-pr can't be used: it also scans the base branch,
+#   which has no lockfiles until this work merges, and errors on the missing file.
 # - schedule / tag push: osv-scanner-reusable fails on any known vuln. This is a
 #   visible required check, not a hard release block — build.yml publishes a DRAFT
 #   release in a separate workflow, so a red OSV check is seen before a maintainer
@@ -35,11 +36,12 @@ jobs:
       actions: read
       contents: read
       security-events: write
-    uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable-pr.yml@a2b667c3c1f146327c5e3ec33cc24173895ae77e # v2.8.0
+    uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@a2b667c3c1f146327c5e3ec33cc24173895ae77e # v2.8.0
     with:
       scan-args: |-
         --lockfile=./conan/locks/windows/conan.lock
         --lockfile=./conan/locks/linux/conan.lock
+      fail-on-vuln: false
 
   scan:
     name: OSV scan (schedule/tag)

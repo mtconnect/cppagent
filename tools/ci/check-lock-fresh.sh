@@ -32,7 +32,11 @@ trap 'rm -rf "$tmp"' EXIT
 # bumped past the locked version). It will NOT fail just because conancenter
 # published a newer in-range version or recipe revision — refreshing to newer
 # versions is a deliberate `conan lock create --update`, not a CI failure.
-conan lock create . -pr "$profile" --lockfile "$lockfile" --lockfile-out "$tmp/conan.lock" >/dev/null 2>&1
+if ! conan lock create . -pr "$profile" --lockfile "$lockfile" --lockfile-out "$tmp/conan.lock" > "$tmp/conan.out" 2>&1; then
+  echo "ERROR: 'conan lock create' failed for profile=$profile lockfile=$lockfile:" >&2
+  cat "$tmp/conan.out" >&2
+  exit 1
+fi
 
 # Conan stamps each recipe revision with a non-deterministic "%<timestamp>"
 # (the local export time for recipes not pinned in a remote), so a raw diff is
