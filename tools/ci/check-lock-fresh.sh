@@ -32,7 +32,12 @@ trap 'rm -rf "$tmp"' EXIT
 # bumped past the locked version). It will NOT fail just because conancenter
 # published a newer in-range version or recipe revision — refreshing to newer
 # versions is a deliberate `conan lock create --update`, not a CI failure.
-if ! conan lock create . -pr "$profile" --lockfile "$lockfile" --lockfile-out "$tmp/conan.lock" > "$tmp/conan.out" 2>&1; then
+# Pin BOTH host and build profiles to the same OS. Some deps add build tools
+# only when the BUILD machine is that OS — e.g. OpenSSL on Windows tool_requires
+# nasm + strawberryperl (perl) to compile. With a single -pr the build context
+# falls back to the host default profile, so off-platform regeneration would
+# miss them; -pr:b makes the build context explicit and matches the CI runner.
+if ! conan lock create . -pr:h "$profile" -pr:b "$profile" --lockfile "$lockfile" --lockfile-out "$tmp/conan.lock" > "$tmp/conan.out" 2>&1; then
   echo "ERROR: 'conan lock create' failed for profile=$profile lockfile=$lockfile:" >&2
   cat "$tmp/conan.out" >&2
   exit 1
@@ -45,7 +50,7 @@ fi
 norm() { sed -E 's/%[0-9]+(\.[0-9]+)?//g' "$1"; }
 
 if ! diff -u <(norm "$lockfile") <(norm "$tmp/conan.lock"); then
-  echo "ERROR: $lockfile is stale (conanfile.py changed the dependency set). Regenerate with: conan lock create . -pr $profile --update --lockfile-out $lockfile" >&2
+  echo "ERROR: $lockfile is stale (conanfile.py changed the dependency set). Regenerate with: conan lock create . -pr:h $profile -pr:b $profile --update --lockfile-out $lockfile" >&2
   exit 1
 fi
 echo "OK: $lockfile matches the $profile dependency graph."
