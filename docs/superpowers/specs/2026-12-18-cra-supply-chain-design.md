@@ -67,6 +67,7 @@ A fresh reviewer read this doc against the workflows and Dockerfiles. Settled he
     - `conan/locks/windows/conan.lock` (profile `vs64`, 15 packages)
     - `conan/locks/linux/conan.lock` (profile `gcc`, 16 packages — adds `libbacktrace/cci.20210118`)
     They differ by exactly that one package today. OSV's `scan` and `scan-pr` jobs pass `--lockfile` for both; `lock-fresh` runs a per-OS matrix (vs64 on `windows-latest`, gcc on `ubuntu-latest`) because each profile's `include(default)` resolves only where the host default compiler matches. `check-lock-fresh.sh` takes `CONAN_LOCK_PROFILE` + `CONAN_LOCK_FILE` to verify either.
+  - **Freshness check is drift-proof (base-lock).** The check re-resolves with the committed lock as the `--lockfile` base, not a fresh resolution, so it fails only when `conanfile.py` genuinely drifts (a dep added/removed/bumped past the lock) — not when conancenter merely publishes a newer in-range version or recipe revision. Refreshing to newer versions is a deliberate `conan lock create --update`. Both profiles also use `[platform_tool_requires]` (and vs64 `[replace_tool_requires]`) for cmake, so each lock records `cmake/>…#platform`, not a cmake package; the off-platform equivalent profiles used to reproduce the locks must mirror those sections.
 
 Resolved by the maintainer (2026-12-18):
 

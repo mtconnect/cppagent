@@ -26,7 +26,13 @@ lockfile="${CONAN_LOCK_FILE:-conan/locks/windows/conan.lock}"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-conan lock create . -pr "$profile" --lockfile-out "$tmp/conan.lock" >/dev/null 2>&1
+# Re-resolve using the committed lock as the BASE (--lockfile), not a fresh
+# resolution. This holds the already-locked versions, so the check only fails
+# when conanfile.py genuinely drifts from the lock (a dep added, removed, or
+# bumped past the locked version). It will NOT fail just because conancenter
+# published a newer in-range version or recipe revision — refreshing to newer
+# versions is a deliberate `conan lock create --update`, not a CI failure.
+conan lock create . -pr "$profile" --lockfile "$lockfile" --lockfile-out "$tmp/conan.lock" >/dev/null 2>&1
 
 # Conan stamps each recipe revision with a non-deterministic "%<timestamp>"
 # (the local export time for recipes not pinned in a remote), so a raw diff is
@@ -35,7 +41,7 @@ conan lock create . -pr "$profile" --lockfile-out "$tmp/conan.lock" >/dev/null 2
 norm() { sed -E 's/%[0-9]+(\.[0-9]+)?//g' "$1"; }
 
 if ! diff -u <(norm "$lockfile") <(norm "$tmp/conan.lock"); then
-  echo "ERROR: $lockfile is stale (dependency set changed). Regenerate with: conan lock create . -pr $profile --lockfile-out $lockfile" >&2
+  echo "ERROR: $lockfile is stale (conanfile.py changed the dependency set). Regenerate with: conan lock create . -pr $profile --update --lockfile-out $lockfile" >&2
   exit 1
 fi
 echo "OK: $lockfile matches the $profile dependency graph."
