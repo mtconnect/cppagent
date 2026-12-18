@@ -303,6 +303,7 @@ set(AGENT_SOURCES
 
         "${SOURCE_DIR}/sink/rest_sink/error.cpp"
         "${SOURCE_DIR}/sink/rest_sink/file_cache.cpp"
+        "${SOURCE_DIR}/sink/rest_sink/mep.cpp"
         "${SOURCE_DIR}/sink/rest_sink/rest_service.cpp"
         "${SOURCE_DIR}/sink/rest_sink/server.cpp"
         "${SOURCE_DIR}/sink/rest_sink/session_impl.cpp"
@@ -340,6 +341,7 @@ find_package(date REQUIRED)
 find_package(OpenSSL REQUIRED)
 find_package(mqtt_cpp REQUIRED)
 find_package(RapidJSON REQUIRED)
+find_package(miniz REQUIRED)
 
 ## configure a header file to pass some of the CMake settings to the source code
 configure_file("${SOURCE_DIR}/version.h.in" "${PROJECT_BINARY_DIR}/agent_lib/mtconnect/version.h")
@@ -414,7 +416,7 @@ target_link_libraries(
   PUBLIC
   boost::boost LibXml2::LibXml2 date::date openssl::openssl
   mqtt_cpp::mqtt_cpp 
-  rapidjson BZip2::BZip2
+  rapidjson BZip2::BZip2 miniz::miniz
   
   $<$<PLATFORM_ID:Linux>:pthread>
   $<$<PLATFORM_ID:Windows>:bcrypt>
