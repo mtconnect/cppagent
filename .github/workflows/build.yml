@@ -68,7 +68,7 @@ jobs:
         echo $CTEST_OUTPUT_ON_FAILURE
               
     - name: Checkout Agent
-      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
     - name: Restore cached conan packages
       id: cache
@@ -184,7 +184,7 @@ jobs:
         sudo apt install -y build-essential cmake gcc-11 g++-11 python3 autoconf automake
       
     - name: Checkout Agent
-      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
     - name: Restore cached conan packages
       id: cache
@@ -321,7 +321,7 @@ jobs:
             
     steps:
     - name: Checkout Agent
-      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
     - name: Restore cached conan packages
       id: cache
