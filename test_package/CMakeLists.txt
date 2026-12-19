@@ -7,6 +7,14 @@ if(NOT DEVELOPMENT)
   project(mtconnect_agent_tests LANGUAGES CXX)
 endif()
 
+# The PCH helpers (agent_target_pch_reuse) are defined by the root project in a
+# DEVELOPMENT build. When test_package is configured standalone as a Conan test
+# package the root CMakeLists is not processed, so pull the helpers in here.
+# (With no in-tree agent_lib target to reuse, the helper is a safe no-op there.)
+if(NOT COMMAND agent_target_pch_reuse)
+  include(${CMAKE_CURRENT_LIST_DIR}/../cmake/precompiled_headers.cmake)
+endif()
+
 set(USE_FOLDERS ON)
 
 if(SHARED_AGENT_LIB AND UNIX AND NOT APPLE)
