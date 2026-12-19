@@ -174,6 +174,7 @@ else()
 endif()
 
 target_compile_definitions(agent_test_lib PUBLIC ${COMMON_DEFINITIONS})
+agent_target_pch_reuse(agent_test_lib)
 target_clangtidy_setup(agent_test_lib)
 target_clangformat_setup(agent_test_lib)
 set_target_properties(agent_test_lib PROPERTIES FOLDER "test")
@@ -193,6 +194,7 @@ macro(add_agent_test AGENT_TEST_NAME ADD_TEST_HELPER SUB_FOLDER)
     ${COMMON_DEFINITIONS}
     "TEST_BIN_ROOT_DIR=\"$<TARGET_FILE_DIR:${AGENT_TEST_NAME}_test>/../Resources\"")
   target_compile_features(${AGENT_TEST_NAME}_test PUBLIC ${CXX_COMPILE_FEATURES})
+  agent_target_pch_reuse(${AGENT_TEST_NAME}_test)
 
   # Organize into folders
   set_target_properties(${AGENT_TEST_NAME}_test PROPERTIES FOLDER "test/${SUB_FOLDER}")

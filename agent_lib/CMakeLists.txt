@@ -465,6 +465,10 @@ endif()
   
 # set_property(SOURCE ${AGENT_SOURCES} PROPERTY COMPILE_FLAGS_DEBUG "${COVERAGE_FLAGS}")
 target_compile_features(agent_lib PUBLIC ${CXX_COMPILE_FEATURES})
+
+# Precompiled header for the stable heavy hubs (config.hpp, Boost, entity core).
+agent_target_pch(agent_lib)
+
 target_clangformat_setup(agent_lib)
 target_clangtidy_setup(agent_lib)
 

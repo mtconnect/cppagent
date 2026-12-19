@@ -34,6 +34,8 @@ target_link_libraries(
   $<$<PLATFORM_ID:Windows>:shlwapi>
   )
 
+agent_target_pch_reuse(agent)
+
 target_clangtidy_setup(agent)
 
 
