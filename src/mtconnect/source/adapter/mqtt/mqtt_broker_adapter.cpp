@@ -18,14 +18,22 @@
 #include "mqtt_broker_adapter.hpp"
 
 #include <boost/asio/ip/address.hpp>
+#include <boost/asio/ssl.hpp>
+#include <boost/beast/http.hpp>
+#include <boost/beast/websocket.hpp>
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/uuid/uuid_generators.hpp>
 #include <boost/uuid/uuid_io.hpp>
 
 #include <fstream>
-#include <mqtt/broker/broker.hpp>
-#include <mqtt_server_cpp.hpp>
-#include <openssl/ssl.h>
+#include <optional>
+
+#include <async_mqtt/all.hpp>
+#include <async_mqtt/asio_bind/predefined_layer/mqtts.hpp>
+#include <async_mqtt/asio_bind/predefined_layer/ws.hpp>
+#include <async_mqtt/asio_bind/predefined_layer/wss.hpp>
+#include <broker/broker.hpp>
+#include <broker/endpoint_variant.hpp>
 
 #include "mtconnect/configuration/config_options.hpp"
 #include "mtconnect/mqtt/mqtt_client_impl.hpp"
@@ -33,21 +41,95 @@
 using namespace std;
 namespace asio = boost::asio;
 namespace pt = boost::property_tree;
+namespace am = async_mqtt;
+namespace bs = boost::beast;
 
 namespace mtconnect {
   using namespace pipeline;
   using namespace mqtt_client;
 
   namespace source::adapter::mqtt_adapter {
-    namespace mb = MQTT_NS::broker;
+    /// @brief Strip `//`, `/* */` and `#` comments from a JSON security file, ignoring comment
+    ///        markers inside quoted strings. async_mqtt's own json_remove_comments drops only
+    ///        `//` and `/* */`; `#` is supported here for backward compatibility with existing
+    ///        mqtt_cpp-format security files (e.g. a `"topic": "#"` rule must be preserved).
+    static std::string removeJsonComments(std::istream& in)
+    {
+      std::string out;
+      bool inString = false, escape = false;
+      char c;
+      while (in.get(c))
+      {
+        if (inString)
+        {
+          out += c;
+          if (escape)
+            escape = false;
+          else if (c == '\\')
+            escape = true;
+          else if (c == '"')
+            inString = false;
+          continue;
+        }
 
-    /// @brief Embedded MQTT broker with an external listener for devices and an internal
-    ///        loopback listener used by the adapter to subscribe to the ingest topics.
+        if (c == '"')
+        {
+          inString = true;
+          out += c;
+          continue;
+        }
+
+        if (c == '#')
+        {
+          while (in.get(c) && c != '\n')
+          {
+          }
+          if (in)
+            out += '\n';
+          continue;
+        }
+
+        if (c == '/' && in.peek() == '/')
+        {
+          while (in.get(c) && c != '\n')
+          {
+          }
+          if (in)
+            out += '\n';
+          continue;
+        }
+
+        if (c == '/' && in.peek() == '*')
+        {
+          in.get();  // consume '*'
+          char prev = 0;
+          while (in.get(c))
+          {
+            if (prev == '*' && c == '/')
+              break;
+            prev = c;
+          }
+          continue;
+        }
+
+        out += c;
+      }
+      return out;
+    }
+
+    /// @brief Server-side endpoint variant supporting all four transports (TCP, WebSocket,
+    ///        TLS and WebSocket-over-TLS). The broker routes any of them.
+    using epv_type =
+        am::basic_endpoint_variant<am::role::server, 2, am::protocol::mqtt, am::protocol::ws,
+                                   am::protocol::mqtts, am::protocol::wss>;
+
+    /// @brief Embedded MQTT broker (async_mqtt) with an external listener for devices and an
+    ///        internal loopback listener used by the adapter to subscribe to the ingest topics.
     class MqttBroker : public std::enable_shared_from_this<MqttBroker>
     {
     public:
       MqttBroker(asio::io_context& io, const ConfigOptions& options)
-        : m_ioContext(io), m_options(options), m_broker(io)
+        : m_ioContext(io), m_options(options), m_broker(io.get_executor())
       {
         // The ingest user only exists inside this process and can only subscribe to the
         // configured Topics.
@@ -63,38 +145,46 @@ namespace mtconnect {
       /// @return the port the external listener is bound to
       uint16_t start(const asio::ip::address& address, uint16_t port)
       {
-        asio::ip::tcp::endpoint endpoint(address, port);
         bool tls = IsOptionSet(m_options, configuration::MqttTls);
         bool ws = IsOptionSet(m_options, configuration::MqttWs);
 
+        if (tls)
+          m_tlsContext.emplace(makeTlsContext());
+
+        asio::ip::tcp::endpoint endpoint(address, port);
+        m_externalAcceptor.emplace(m_ioContext, endpoint);
+        m_port = m_externalAcceptor->local_endpoint().port();
+
         if (tls && ws)
-          m_port = listen(m_tlsWsServer.emplace(endpoint, makeTlsContext(), m_ioContext), true);
+          acceptWss(*m_externalAcceptor);
         else if (tls)
-          m_port = listen(m_tlsServer.emplace(endpoint, makeTlsContext(), m_ioContext), true);
+          acceptMqtts(*m_externalAcceptor);
         else if (ws)
-          m_port = listen(m_wsServer.emplace(endpoint, m_ioContext), false);
+          acceptWs(*m_externalAcceptor);
         else
-          m_port = listen(m_tcpServer.emplace(endpoint, m_ioContext), false);
+          acceptMqtt(*m_externalAcceptor);
 
-        m_internalPort = listen(
-            m_internalServer.emplace(asio::ip::tcp::endpoint(asio::ip::address_v4::loopback(), 0),
-                                     m_ioContext),
-            false);
+        // The internal loopback listener is always plain TCP for the ingest subscriber.
+        asio::ip::tcp::endpoint internal(asio::ip::address_v4::loopback(), 0);
+        m_internalAcceptor.emplace(m_ioContext, internal);
+        m_internalPort = m_internalAcceptor->local_endpoint().port();
+        acceptMqtt(*m_internalAcceptor);
 
+        m_running = true;
         LOG(info) << "MQTT Broker: listening on " << address << ':' << m_port
                   << (tls ? " (TLS)" : "") << (ws ? " (WebSocket)" : "");
 
         return m_port;
       }
 
-      /// @brief Close the listeners and disconnect all clients
+      /// @brief Close the listeners
       void stop()
       {
         if (!close())
           return;
 
-        // The broker's connection handlers capture the broker, keep it alive until the aborted
-        // operations from the closed connections have completed.
+        // The broker's connection handlers keep sessions alive on the io_context; give the
+        // aborted operations from the closed acceptors a moment to complete.
         if (!m_ioContext.stopped())
         {
           auto timer = make_shared<asio::steady_timer>(m_ioContext, 2s);
@@ -114,96 +204,151 @@ namespace mtconnect {
           return false;
         m_running = false;
 
-        if (m_tcpServer)
-          m_tcpServer->close();
-        if (m_tlsServer)
-          m_tlsServer->close();
-        if (m_wsServer)
-          m_wsServer->close();
-        if (m_tlsWsServer)
-          m_tlsWsServer->close();
-        if (m_internalServer)
-          m_internalServer->close();
-
-        {
-          std::lock_guard<std::mutex> lock(m_mutex);
-          for (auto& wp : m_connections)
-          {
-            if (auto con = wp.lock())
-              con->force_disconnect();
-          }
-          m_connections.clear();
-        }
-
-        m_broker.clear_all_sessions();
-        m_broker.clear_all_retained_topics();
+        boost::system::error_code ec;
+        if (m_externalAcceptor)
+          m_externalAcceptor->close(ec);
+        if (m_internalAcceptor)
+          m_internalAcceptor->close(ec);
 
         return true;
       }
 
-      template <typename Server>
-      uint16_t listen(Server& server, bool tls)
+      /// @brief Accept a plain TCP (mqtt) connection and hand it to the broker
+      void acceptMqtt(asio::ip::tcp::acceptor& acceptor)
       {
-        if constexpr (std::is_same_v<Server, MQTT_NS::server_tls<>> ||
-                      std::is_same_v<Server, MQTT_NS::server_tls_ws<>>)
-        {
-          // mqtt_cpp always requests a peer certificate, so accept any presented certificate
-          // unless client verification is required.
-          bool verify = IsOptionSet(m_options, configuration::TlsVerifyClientCertificate);
-          server.set_verify_callback(
-              [verify](bool preverified, asio::ssl::verify_context&,
-                       std::shared_ptr<MQTT_NS::optional<std::string>> const&) {
-                return !verify || preverified;
+        auto epsp = std::make_shared<am::basic_endpoint<am::role::server, 2, am::protocol::mqtt>>(
+            am::protocol_version::undetermined, asio::make_strand(m_ioContext.get_executor()));
+        auto& lowest = epsp->lowest_layer();
+        acceptor.async_accept(
+            lowest,
+            [self = shared_from_this(), &acceptor, epsp](boost::system::error_code ec) mutable {
+              if (!ec)
+              {
+                epsp->underlying_accepted();
+                self->m_broker.handle_accept(epv_type {am::force_move(epsp)});
+              }
+              if (acceptor.is_open())
+                self->acceptMqtt(acceptor);
+            });
+      }
+
+      /// @brief Accept a TLS (mqtts) connection, run the TLS handshake and hand it to the broker
+      void acceptMqtts(asio::ip::tcp::acceptor& acceptor)
+      {
+        auto epsp = std::make_shared<am::basic_endpoint<am::role::server, 2, am::protocol::mqtts>>(
+            am::protocol_version::undetermined, asio::make_strand(m_ioContext.get_executor()),
+            *m_tlsContext);
+        auto& lowest = epsp->lowest_layer();
+        acceptor.async_accept(
+            lowest,
+            [self = shared_from_this(), &acceptor, epsp](boost::system::error_code ec) mutable {
+              if (!ec)
+              {
+                epsp->next_layer().async_handshake(
+                    asio::ssl::stream_base::server,
+                    [self, epsp](boost::system::error_code hec) mutable {
+                      if (!hec)
+                      {
+                        epsp->underlying_accepted();
+                        self->m_broker.handle_accept(epv_type {am::force_move(epsp)});
+                      }
+                      else
+                        LOG(debug) << "MQTT Broker: TLS handshake failed: " << hec.message();
+                    });
+              }
+              if (acceptor.is_open())
+                self->acceptMqtts(acceptor);
+            });
+      }
+
+      /// @brief Accept a WebSocket (ws) connection, upgrade and hand it to the broker
+      void acceptWs(asio::ip::tcp::acceptor& acceptor)
+      {
+        auto epsp = std::make_shared<am::basic_endpoint<am::role::server, 2, am::protocol::ws>>(
+            am::protocol_version::undetermined, asio::make_strand(m_ioContext.get_executor()));
+        auto& lowest = epsp->lowest_layer();
+        acceptor.async_accept(
+            lowest,
+            [self = shared_from_this(), &acceptor, epsp](boost::system::error_code ec) mutable {
+              if (!ec)
+                self->upgradeWs(epsp);
+              if (acceptor.is_open())
+                self->acceptWs(acceptor);
+            });
+      }
+
+      /// @brief Accept a WebSocket-over-TLS (wss) connection, run the TLS handshake, upgrade and
+      ///        hand it to the broker
+      void acceptWss(asio::ip::tcp::acceptor& acceptor)
+      {
+        auto epsp = std::make_shared<am::basic_endpoint<am::role::server, 2, am::protocol::wss>>(
+            am::protocol_version::undetermined, asio::make_strand(m_ioContext.get_executor()),
+            *m_tlsContext);
+        auto& lowest = epsp->lowest_layer();
+        acceptor.async_accept(
+            lowest,
+            [self = shared_from_this(), &acceptor, epsp](boost::system::error_code ec) mutable {
+              if (!ec)
+              {
+                epsp->next_layer().next_layer().async_handshake(
+                    asio::ssl::stream_base::server,
+                    [self, epsp](boost::system::error_code hec) mutable {
+                      if (!hec)
+                        self->upgradeWs(epsp);
+                      else
+                        LOG(debug) << "MQTT Broker: TLS handshake failed: " << hec.message();
+                    });
+              }
+              if (acceptor.is_open())
+                self->acceptWss(acceptor);
+            });
+      }
+
+      /// @brief Read the HTTP upgrade request and complete the WebSocket handshake for a ws or wss
+      ///        endpoint, then hand it to the broker. Works for both transports because the HTTP
+      ///        bytes are read from the WebSocket stream's next layer (TCP for ws, TLS for wss).
+      template <typename Endpoint>
+      void upgradeWs(std::shared_ptr<Endpoint> epsp)
+      {
+        auto sb = std::make_shared<asio::streambuf>();
+        auto request = std::make_shared<bs::http::request<bs::http::string_body>>();
+        auto& wsLayer = epsp->next_layer();
+        bs::http::async_read(
+            wsLayer.next_layer(), *sb, *request,
+            [self = shared_from_this(), epsp, sb, request](boost::system::error_code ec,
+                                                           std::size_t) mutable {
+              if (ec || !bs::websocket::is_upgrade(*request))
+              {
+                if (ec)
+                  LOG(debug) << "MQTT Broker: WebSocket upgrade read failed: " << ec.message();
+                return;
+              }
+
+              auto& wsLayer = epsp->next_layer();
+              // Echo the "mqtt" subprotocol back if the client requested it.
+              for (auto it = request->find(bs::http::field::sec_websocket_protocol);
+                   it != request->end(); ++it)
+              {
+                if (it->value() == "mqtt")
+                {
+                  wsLayer.set_option(bs::websocket::stream_base::decorator(
+                      [name = it->name(), value = it->value()](bs::websocket::response_type& res) {
+                        res.set(name, value);
+                      }));
+                  break;
+                }
+              }
+
+              wsLayer.async_accept(*request, [self, epsp](boost::system::error_code aec) mutable {
+                if (!aec)
+                {
+                  epsp->underlying_accepted();
+                  self->m_broker.handle_accept(epv_type {am::force_move(epsp)});
+                }
+                else
+                  LOG(debug) << "MQTT Broker: WebSocket accept failed: " << aec.message();
               });
-        }
-
-        server.set_accept_handler([this, tls](mb::con_sp_t spep) { accept(std::move(spep), tls); });
-        server.set_error_handler([this](MQTT_NS::error_code ec) {
-          if (m_running && ec != asio::error::operation_aborted)
-            LOG(error) << "MQTT Broker: accept failed: " << ec.message();
-        });
-        server.listen();
-        m_running = true;
-
-        return server.port();
-      }
-
-      void accept(mb::con_sp_t spep, bool tls)
-      {
-        if (tls && IsOptionSet(m_options, configuration::TlsVerifyClientCertificate) &&
-            !hasVerifiedPeerCertificate(*spep))
-        {
-          LOG(warning) << "MQTT Broker: rejecting connection without a valid client certificate";
-          boost::system::error_code ec;
-          spep->socket().lowest_layer().close(ec);
-          return;
-        }
-
-        {
-          std::lock_guard<std::mutex> lock(m_mutex);
-          m_connections.remove_if([](const auto& wp) { return wp.expired(); });
-          m_connections.emplace_back(spep);
-        }
-
-        m_broker.handle_accept(std::move(spep));
-      }
-
-      static bool hasVerifiedPeerCertificate(mb::endpoint_t& ep)
-      {
-        try
-        {
-          auto ssl = MQTT_NS::any_cast<SSL*>(ep.socket().native_handle());
-          if (auto cert = SSL_get1_peer_certificate(ssl))
-          {
-            X509_free(cert);
-            return SSL_get_verify_result(ssl) == X509_V_OK;
-          }
-        }
-        catch (std::exception& e)
-        {
-          LOG(error) << "MQTT Broker: cannot get TLS session: " << e.what();
-        }
-        return false;
+            });
       }
 
       asio::ssl::context makeTlsContext()
@@ -238,10 +383,17 @@ namespace mtconnect {
         if (IsOptionSet(m_options, TlsVerifyClientCertificate))
         {
           LOG(info) << "MQTT Broker: Will only accept client connections with valid certificates";
+          // Require and verify the client certificate during the TLS handshake; a client with no
+          // certificate fails the handshake and is dropped before it can send CONNECT.
+          ctx.set_verify_mode(asio::ssl::verify_peer | asio::ssl::verify_fail_if_no_peer_cert);
           if (auto cas = GetOption<string>(m_options, TlsClientCAs))
             ctx.load_verify_file(*cas);
           else
             LOG(warning) << "MQTT Broker: TlsVerifyClientCertificate without TlsClientCAs";
+        }
+        else
+        {
+          ctx.set_verify_mode(asio::ssl::verify_none);
         }
 
         return ctx;
@@ -249,7 +401,7 @@ namespace mtconnect {
 
       /// @brief Build the broker security from either MqttBrokerSecurity or
       ///        MqttUserName/MqttPassword, and add the internal ingest user.
-      mb::security makeSecurity()
+      am::security makeSecurity()
       {
         using namespace configuration;
 
@@ -286,7 +438,7 @@ namespace mtconnect {
             LOG(fatal) << msg;
             throw FatalException(msg);
           }
-          istringstream json(mb::json_remove_comments(in));
+          istringstream json(removeJsonComments(in));
           pt::read_json(json, root);
           LOG(info) << "MQTT Broker: Loaded security configuration from " << *file;
         }
@@ -340,7 +492,7 @@ namespace mtconnect {
 
         stringstream json;
         pt::write_json(json, root);
-        mb::security security;
+        am::security security;
         security.load_json(json);
         return security;
       }
@@ -348,23 +500,21 @@ namespace mtconnect {
     protected:
       asio::io_context& m_ioContext;
       ConfigOptions m_options;
-      mb::broker_t m_broker;
+
+      // Declared before m_broker so the broker (and the endpoints it owns, which hold a reference
+      // to this context) is destroyed before the context.
+      std::optional<asio::ssl::context> m_tlsContext;
+      am::broker<epv_type> m_broker;
       bool m_running {false};
 
-      std::optional<MQTT_NS::server<>> m_tcpServer;
-      std::optional<MQTT_NS::server_tls<>> m_tlsServer;
-      std::optional<MQTT_NS::server_ws<>> m_wsServer;
-      std::optional<MQTT_NS::server_tls_ws<>> m_tlsWsServer;
-      std::optional<MQTT_NS::server<>> m_internalServer;
+      std::optional<asio::ip::tcp::acceptor> m_externalAcceptor;
+      std::optional<asio::ip::tcp::acceptor> m_internalAcceptor;
 
       uint16_t m_port {0};
       uint16_t m_internalPort {0};
 
       std::string m_ingestUser;
       std::string m_ingestPassword;
-
-      std::mutex m_mutex;
-      std::list<std::weak_ptr<mb::endpoint_t>> m_connections;
     };
 
     /// @brief The address to listen on: MqttHost as an IP address, or else the address the host

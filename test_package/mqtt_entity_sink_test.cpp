@@ -212,50 +212,25 @@ TEST_F(MqttEntitySinkTest, mqtt_entity_sink_should_use_flat_topic_structure)
   createServer({});
   startServer();
 
-  auto client = mqtt::make_async_client(m_agentTestHelper->m_ioContext.get(), "localhost", m_port);
-
-  client->set_client_id("test_client");
-  client->set_clean_session(true);
-  client->set_keep_alive_sec(30);
-
-  bool subscribed = false;
-  client->set_connack_handler([client](bool sp, mqtt::connect_return_code connack_return_code) {
-    if (connack_return_code == mqtt::connect_return_code::accepted)
-    {
-      auto pid = client->acquire_unique_packet_id();
-      client->async_subscribe(pid, "MTConnect/#", MQTT_NS::qos::at_least_once,
-                              [](MQTT_NS::error_code ec) { EXPECT_FALSE(ec); });
-    }
-    return true;
-  });
-
-  client->set_suback_handler(
-      [&subscribed](std::uint16_t packet_id, std::vector<mqtt::suback_return_code> results) {
-        subscribed = true;
-        return true;
-      });
-
   size_t messageCount = 0;
-  client->set_publish_handler(
-      [&messageCount, &gotMessage, &receivedTopic](mqtt::optional<std::uint16_t> packet_id,
-                                                   mqtt::publish_options pubopts,
-                                                   mqtt::buffer topic_name, mqtt::buffer contents) {
-        receivedTopic = topic_name;
-        std::cout << "Received topic: " << topic_name << " payload: " << contents << std::endl;
-        if (topic_name.find("MTConnect/Devices/") == 0 &&
-            topic_name.find("/Observations/") != std::string::npos)
-        {
-          messageCount += 1;
-          gotMessage = true;
-        }
-        return true;
-      });
+  auto handler = make_unique<ClientHandler>();
+  handler->m_receive = [&messageCount, &gotMessage, &receivedTopic](
+                           std::shared_ptr<MqttClient>, const std::string& topic,
+                           const std::string& payload) {
+    receivedTopic = topic;
+    std::cout << "Received topic: " << topic << " payload: " << payload << std::endl;
+    if (topic.find("MTConnect/Devices/") == 0 && topic.find("/Observations/") != std::string::npos)
+    {
+      messageCount += 1;
+      gotMessage = true;
+    }
+  };
 
-  client->async_connect([](mqtt::error_code ec) { ASSERT_FALSE(ec) << "Cannot connect"; });
-
-  // Wait for subscription to complete
-  ASSERT_TRUE(waitFor(10s, [&subscribed]() { return subscribed; }))
-      << "Subscription never completed";
+  createClient(ConfigOptions {}, std::move(handler));
+  ASSERT_TRUE(startClient());
+  m_client->subscribe("MTConnect/#");
+  // Allow the subscription to take effect before the sink connects and publishes.
+  m_agentTestHelper->m_ioContext.run_for(200ms);
 
   // Create the agent and wait for its MQTT sink to connect.
   createAgent("", {{configuration::DisableAgentDevice, true}});
@@ -283,8 +258,6 @@ TEST_F(MqttEntitySinkTest, mqtt_entity_sink_should_use_flat_topic_structure)
       << "Topic doesn't contain /Observations/: " << receivedTopic;
   EXPECT_EQ("MTConnect/Devices/000/Observations/p3", receivedTopic)
       << "Topic does not match expected format: " << receivedTopic;
-
-  client->async_disconnect();
 
   stopAgent();
   stopClient();

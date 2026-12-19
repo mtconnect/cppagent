@@ -339,7 +339,7 @@ find_package(Boost REQUIRED)
 find_package(LibXml2 REQUIRED)
 find_package(date REQUIRED)
 find_package(OpenSSL REQUIRED)
-find_package(mqtt_cpp REQUIRED)
+find_package(async_mqtt REQUIRED)
 find_package(RapidJSON REQUIRED)
 find_package(miniz REQUIRED)
 
@@ -415,7 +415,7 @@ target_link_libraries(
   agent_lib
   PUBLIC
   boost::boost LibXml2::LibXml2 date::date openssl::openssl
-  mqtt_cpp::mqtt_cpp 
+  async_mqtt::async_mqtt
   rapidjson BZip2::BZip2 miniz::miniz
   
   $<$<PLATFORM_ID:Linux>:pthread>

@@ -32,7 +32,6 @@ else()
   find_package(date REQUIRED  GLOBAL)
   find_package(OpenSSL REQUIRED  GLOBAL)
   find_package(nlohmann_json REQUIRED GLOBAL)
-  find_package(mqtt_cpp REQUIRED GLOBAL)
   find_package(RapidJSON REQUIRED GLOBAL)
   find_package(mtconnect_agent REQUIRED GLOBAL)
 
