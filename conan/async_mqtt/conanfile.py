@@ -13,7 +13,7 @@ class AsyncMqttConan(ConanFile):
     topics = ("mqtt",)
     # async_mqtt is header-only; the embeddable broker lives under tool/include
     # and uses OpenSSL (security.hpp -> <openssl/evp.h>) plus Boost.Asio/Beast.
-    requires = ["boost/1.88.0", "openssl/3.6.0"]
+    requires = ["boost/1.91.0", "openssl/3.6.0"]
     no_copy_source = True
 
     def source(self):

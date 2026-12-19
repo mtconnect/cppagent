@@ -53,9 +53,9 @@ class MTConnectAgentConan(ConanFile):
         "boost*:without_fiber": True,
         "boost*:without_math": True,
         "boost*:without_contract": True,
-        "boost*:without_serialization": True,
         "boost*:without_wave": True,
         "boost*:without_graph_parallel": True,
+        "boost*:without_cobalt": True,
 
         "libxml2*:shared": False,
         "libxml2*:include_utils": False,
@@ -119,7 +119,7 @@ class MTConnectAgentConan(ConanFile):
             self.tool_requires_version("doxygen", [1, 16, 0])
 
     def requirements(self):
-        self.requires("boost/1.88.0", headers=True, libs=True, transitive_headers=True, transitive_libs=True)
+        self.requires("boost/1.91.0", headers=True, libs=True, transitive_headers=True, transitive_libs=True)
         self.requires("libxml2/2.14.5", headers=True, libs=True, visible=True, transitive_headers=True, transitive_libs=True)
         self.requires("date/3.0.4", headers=True, libs=True, transitive_headers=True, transitive_libs=True)
         self.requires("nlohmann_json/3.12.0", headers=True, libs=False, transitive_headers=True, transitive_libs=False)
