@@ -207,46 +207,48 @@ namespace mtconnect::sink::rest_sink {
         return fail(status::bad_request, "Missing request Id", ec);
       }
 
-      // Completing the finished write and starting the next one must happen under a single lock.
-      // Splitting them lets a concurrent writeChunk observe m_busy == false and begin a second
-      // async_write that overlaps the queued one we start here, which Beast's soft_mutex forbids
-      // (only one outstanding write per stream) and aborts on in debug builds.
-      LOG(trace) << "Waiting for mutex";
-      std::lock_guard<std::mutex> lock(m_mutex);
-
-      LOG(trace) << "sent chunk for ws: " << id;
-
-      auto req = m_requestManager.findRequest(id);
-      if (req != nullptr)
       {
-        if (req->m_complete)
-        {
-          boost::asio::post(derived().getExecutor(), req->m_complete);
-          req->m_complete = nullptr;
-        }
+        LOG(trace) << "Waiting for mutex";
+        std::lock_guard<std::mutex> lock(m_mutex);
 
-        if (!req->m_streaming)
+        LOG(trace) << "sent chunk for ws: " << id;
+
+        auto req = m_requestManager.findRequest(id);
+        if (req != nullptr)
         {
-          m_requestManager.remove(id);
+          if (req->m_complete)
+          {
+            boost::asio::post(derived().getExecutor(), req->m_complete);
+            req->m_complete = nullptr;
+          }
+
+          if (!req->m_streaming)
+          {
+            m_requestManager.remove(id);
+          }
+
+          if (m_messageQueue.size() == 0)
+          {
+            m_busy = false;
+          }
+        }
+        else
+        {
+          LOG(error) << "WebsocketSession::sent: Cannot find request for id: " << id;
         }
       }
-      else
-      {
-        LOG(error) << "WebsocketSession::sent: Cannot find request for id: " << id;
-      }
 
-      // Start the next queued write, or clear busy if there is nothing left. Always resolve m_busy
-      // here (even when the request was not found) so the queue cannot stall with m_busy stuck true.
-      if (!m_messageQueue.empty())
       {
         LOG(trace) << "Waiting for mutex to send next";
-        auto msg = std::move(m_messageQueue.front());
-        m_messageQueue.pop_front();
-        send(msg.m_body, msg.m_complete, msg.m_requestId);
-      }
-      else
-      {
-        m_busy = false;
+        std::lock_guard<std::mutex> lock(m_mutex);
+
+        // Check for queued messages
+        if (m_messageQueue.size() > 0)
+        {
+          auto& msg = m_messageQueue.front();
+          send(msg.m_body, msg.m_complete, msg.m_requestId);
+          m_messageQueue.pop_front();
+        }
       }
     }
 
