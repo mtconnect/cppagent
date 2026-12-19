@@ -55,6 +55,26 @@ TEST(TimestampExtractorTest, extracts_iso8601_timestamp_from_token_list)
   ASSERT_FALSE(timestamped->m_duration);
 }
 
+TEST(TimestampExtractorTest, extracts_timestamp_from_property_when_token_list_is_empty)
+{
+  // Tokens carrying a timestamp property but no tokens exercises the else-if
+  // branch of ExtractTimestamp::operator(), which previously dereferenced a
+  // null Timestamped pointer.
+  auto tokens =
+      make_shared<Tokens>("Tokens", Properties {{"timestamp", "2021-01-19T12:00:00.12345Z"s}});
+  ASSERT_TRUE(tokens->m_tokens.empty());
+
+  auto extractor = make_shared<ExtractTimestamp>(false);
+  extractor->bind(make_shared<NullTransform>(TypeGuard<Entity>(RUN)));
+  auto out = (*extractor)(tokens);
+  auto timestamped = dynamic_pointer_cast<Timestamped>(out);
+  ASSERT_TRUE(timestamped);
+
+  ASSERT_EQ(1, out->getProperties().size());
+  ASSERT_EQ("2021-01-19T12:00:00.12345Z", format(timestamped->m_timestamp));
+  ASSERT_FALSE(timestamped->m_duration);
+}
+
 TEST(TimestampExtractorTest, extracts_timestamp_and_duration_when_at_sign_is_present)
 {
   auto tokens = make_shared<Tokens>("Tokens", Properties());
