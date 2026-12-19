@@ -24,6 +24,7 @@
 #include <nlohmann/json.hpp>
 
 #include "agent_test_helper.hpp"
+#include "mqtt_test_client.hpp"
 #include "mtconnect/buffer/checkpoint.hpp"
 #include "mtconnect/device_model/data_item/data_item.hpp"
 #include "mtconnect/entity/json_parser.hpp"
@@ -40,6 +41,9 @@ using namespace mtconnect::device_model::data_item;
 using namespace mtconnect::sink::mqtt_sink;
 using namespace mtconnect::sink::rest_sink;
 using namespace mtconnect::mqtt_client;
+using namespace mtconnect::test_mqtt;
+
+namespace am = async_mqtt;
 
 using json = nlohmann::json;
 
@@ -232,87 +236,24 @@ TEST_F(MqttIsolatedUnitTest, mqtt_tcp_client_should_receive_loopback_publication
 
   ASSERT_NE(0, m_port);
 
-  std::uint16_t pid_sub1;
+  auto client = make_shared<TcpClient>(m_agentTestHelper->m_ioContext, "127.0.0.1", m_port);
+  client->m_clientId = "cliendId1";
+  client->startConnect(std::nullopt, std::nullopt);
+  ASSERT_TRUE(waitFor(5s, [&]() { return client->m_connackCode.has_value() || client->m_closed; }));
+  ASSERT_EQ(am::connect_return_code::accepted, client->m_connackCode);
 
-  auto client = mqtt::make_async_client(m_agentTestHelper->m_ioContext.get(), "localhost", m_port);
+  client->subscribe("mqtt_tcp_client_cpp/topic1");
+  ASSERT_TRUE(waitFor(5s, [&]() { return client->m_subscribed; }));
 
-  client->set_client_id("cliendId1");
-  client->set_clean_session(true);
-  client->set_keep_alive_sec(30);
+  client->publish("mqtt_tcp_client_cpp/topic1", "test1", am::qos::at_most_once);
+  ASSERT_TRUE(waitFor(5s, [&]() { return !client->m_messages.empty(); }));
 
-  client->set_connack_handler([&client, &pid_sub1](bool sp,
-                                                   mqtt::connect_return_code connack_return_code) {
-    std::cout << "Connack handler called" << std::endl;
-    std::cout << "Session Present: " << std::boolalpha << sp << std::endl;
-    std::cout << "Connack Return Code: " << connack_return_code << std::endl;
-    if (connack_return_code == mqtt::connect_return_code::accepted)
-    {
-      pid_sub1 = client->acquire_unique_packet_id();
-
-      client->async_subscribe(pid_sub1, "mqtt_tcp_client_cpp/topic1", MQTT_NS::qos::at_most_once,
-                              //[optional] checking async_subscribe completion code
-                              [](MQTT_NS::error_code ec) {
-                                EXPECT_FALSE(ec);
-                                std::cout << "async_tcp_subscribe callback: " << ec.message()
-                                          << std::endl;
-                              });
-    }
-    return true;
-  });
-  client->set_close_handler([] { std::cout << "closed" << std::endl; });
-
-  client->set_suback_handler(
-      [&client, &pid_sub1](std::uint16_t packet_id, std::vector<mqtt::suback_return_code> results) {
-        std::cout << "suback received. packet_id: " << packet_id << std::endl;
-        for (auto const& e : results)
-        {
-          std::cout << "subscribe result: " << e << std::endl;
-        }
-
-        if (packet_id == pid_sub1)
-        {
-          client->async_publish("mqtt_tcp_client_cpp/topic1", "test1", MQTT_NS::qos::at_most_once,
-                                //[optional] checking async_publish completion code
-                                [packet_id](MQTT_NS::error_code ec) {
-                                  EXPECT_FALSE(ec);
-
-                                  std::cout << "async_tcp_publish callback: " << ec.message()
-                                            << std::endl;
-                                  ASSERT_TRUE(packet_id);
-                                });
-        }
-
-        return true;
-      });
-
-  bool received = false;
-  client->set_publish_handler([&client, &received](mqtt::optional<std::uint16_t> packet_id,
-                                                   mqtt::publish_options pubopts,
-                                                   mqtt::buffer topic_name, mqtt::buffer contents) {
-    std::cout << "publish received."
-              << " dup: " << pubopts.get_dup() << " qos: " << pubopts.get_qos()
-              << " retain: " << pubopts.get_retain() << std::endl;
-    if (packet_id)
-      std::cout << "packet_id: " << *packet_id << std::endl;
-    std::cout << "topic_name: " << topic_name << std::endl;
-    std::cout << "contents: " << contents << std::endl;
-
-    EXPECT_EQ("mqtt_tcp_client_cpp/topic1", topic_name);
-    EXPECT_EQ("test1", contents);
-
-    client->async_disconnect();
-    received = true;
-    return true;
-  });
-
-  client->async_connect([](mqtt::error_code ec) { ASSERT_FALSE(ec) << "CAnnot connect"; });
-  ASSERT_TRUE(waitFor(5s, [&received]() { return received; }));
+  EXPECT_EQ("mqtt_tcp_client_cpp/topic1", client->m_messages.front().first);
+  EXPECT_EQ("test1", client->m_messages.front().second);
 }
 
 TEST_F(MqttIsolatedUnitTest, should_connect_using_tls)
 {
-  GTEST_SKIP();
-
   ConfigOptions options {{ServerIp, "127.0.0.1"s},
                          {MqttPort, 0},
                          {MqttTls, true},
@@ -344,8 +285,6 @@ TEST_F(MqttIsolatedUnitTest, should_connect_using_tls)
 
 TEST_F(MqttIsolatedUnitTest, should_connect_using_tls_ws)
 {
-  GTEST_SKIP();
-
   ConfigOptions options {{ServerIp, "127.0.0.1"s},
                          {MqttPort, 0},
                          {MqttTls, true},
@@ -377,8 +316,6 @@ TEST_F(MqttIsolatedUnitTest, should_connect_using_tls_ws)
 
 TEST_F(MqttIsolatedUnitTest, should_connect_using_tls_authentication)
 {
-  GTEST_SKIP();
-
   ConfigOptions options {{ServerIp, "127.0.0.1"s},
                          {MqttPort, 0},
                          {MqttTls, true},
@@ -428,107 +365,27 @@ TEST_F(MqttIsolatedUnitTest, mqtt_tcp_client_authenticates_with_credentials)
 
   ASSERT_NE(0, m_port);
 
-  std::uint16_t pid_sub1;
+  auto client = make_shared<TcpClient>(m_agentTestHelper->m_ioContext, "127.0.0.1", m_port);
+  client->m_clientId = "cliendId1";
+  client->startConnect("MQTT-SINK"s, "mtconnect"s);
+  ASSERT_TRUE(waitFor(5s, [&]() { return client->m_connackCode.has_value() || client->m_closed; }));
+  ASSERT_EQ(am::connect_return_code::accepted, client->m_connackCode);
 
-  auto client = mqtt::make_async_client(m_agentTestHelper->m_ioContext.get(), "localhost", m_port);
+  // The sink-side authentication and authorization helpers gate access before publishing.
+  MqttAuthentication authentication(options);
+  ASSERT_TRUE(authentication.checkCredentials());
+  MqttAuthorization authorization(options);
+  ASSERT_TRUE(
+      authorization.getPermissionsForClient("mqtt_tcp_client_cpp/topic1").hasAuthorization());
 
-  client->set_client_id("cliendId1");
-  client->set_clean_session(true);
-  client->set_keep_alive_sec(30);
+  client->subscribe("mqtt_tcp_client_cpp/topic1");
+  ASSERT_TRUE(waitFor(5s, [&]() { return client->m_subscribed; }));
 
-  MqttAuthorization* mqttAuct = new MqttAuthorization(options);
-  MqttTopicPermission permission = mqttAuct->getPermissionsForClient("mqtt_tcp_client_cpp/topic1");
+  client->publish("mqtt_tcp_client_cpp/topic1", "test1", am::qos::at_most_once);
+  ASSERT_TRUE(waitFor(5s, [&]() { return !client->m_messages.empty(); }));
 
-  client->set_connack_handler([&](bool sp, mqtt::connect_return_code connack_return_code) {
-    std::cout << "Connack handler called" << std::endl;
-    std::cout << "Session Present: " << std::boolalpha << sp << std::endl;
-    std::cout << "Connack Return Code: " << connack_return_code << std::endl;
-    if (connack_return_code == mqtt::connect_return_code::accepted)
-    {
-      pid_sub1 = client->acquire_unique_packet_id();
-
-      MqttAuthentication* mqttAuth = new MqttAuthentication(options);
-
-      if (!mqttAuth->checkCredentials())
-      {
-        std::cout << "MqttAuthentication Failed. packet_id: " << pid_sub1 << std::endl;
-        client->async_force_disconnect();
-        return false;
-      }
-      else
-      {
-        client->set_user_name("MQTT-SINK");
-        client->set_password("mtconnect");
-      }
-
-      client->async_subscribe(pid_sub1, "mqtt_tcp_client_cpp/topic1", MQTT_NS::qos::at_most_once,
-                              //[optional] checking async_subscribe completion code
-                              [](MQTT_NS::error_code ec) {
-                                EXPECT_FALSE(ec);
-                                std::cout << "async_tcp_subscribe callback: " << ec.message()
-                                          << std::endl;
-                              });
-    }
-    return true;
-  });
-
-  client->set_close_handler([] { std::cout << "closed" << std::endl; });
-
-  client->set_suback_handler(
-      [&client, &pid_sub1, &permission](std::uint16_t packet_id,
-                                        std::vector<mqtt::suback_return_code> results) {
-        std::cout << "suback received. packet_id: " << packet_id << std::endl;
-        for (auto const& e : results)
-        {
-          std::cout << "subscribe result: " << e << std::endl;
-        }
-
-        // check either topic had authorization permissions
-        if (!permission.hasAuthorization())
-        {
-          std::cout << "MqttAuthorization Failed. packet_id: " << pid_sub1 << std::endl;
-          client->async_force_disconnect();
-          return false;
-        }
-
-        if (packet_id == pid_sub1)
-        {
-          client->async_publish("mqtt_tcp_client_cpp/topic1", "test1", MQTT_NS::qos::at_most_once,
-                                //[optional] checking async_publish completion code
-                                [packet_id](MQTT_NS::error_code ec) {
-                                  EXPECT_FALSE(ec);
-
-                                  std::cout << "async_tcp_publish callback: " << ec.message()
-                                            << std::endl;
-                                  ASSERT_TRUE(packet_id);
-                                });
-        }
-
-        return true;
-      });
-
-  bool received = false;
-  client->set_publish_handler([&client, &received](mqtt::optional<std::uint16_t> packet_id,
-                                                   mqtt::publish_options pubopts,
-                                                   mqtt::buffer topic_name, mqtt::buffer contents) {
-    std::cout << "publish received."
-              << " dup: " << pubopts.get_dup() << " qos: " << pubopts.get_qos()
-              << " retain: " << pubopts.get_retain() << std::endl;
-    if (packet_id)
-      std::cout << "packet_id: " << *packet_id << std::endl;
-    std::cout << "topic_name: " << topic_name << std::endl;
-    std::cout << "contents: " << contents << std::endl;
-
-    EXPECT_EQ("mqtt_tcp_client_cpp/topic1", topic_name);
-    EXPECT_EQ("test1", contents);
-
-    client->async_disconnect();
-    received = true;
-    return true;
-  });
-
-  client->async_connect([](mqtt::error_code ec) { ASSERT_FALSE(ec) << "CAnnot connect"; });
-  ASSERT_TRUE(waitFor(5s, [&received]() { return received; }));
+  EXPECT_EQ("mqtt_tcp_client_cpp/topic1", client->m_messages.front().first);
+  EXPECT_EQ("test1", client->m_messages.front().second);
 }
 
 TEST_F(MqttIsolatedUnitTest, mqtt_client_should_publish_last_will)
@@ -543,67 +400,37 @@ TEST_F(MqttIsolatedUnitTest, mqtt_client_should_publish_last_will)
 
   ASSERT_NE(0, m_port);
 
+  // A subscriber watches the last-will topic so we can observe both an explicit publish and the
+  // will the broker delivers on an ungraceful disconnect.
+  auto subscriber = make_shared<TcpClient>(m_agentTestHelper->m_ioContext, "127.0.0.1", m_port);
+  subscriber->m_clientId = "will-subscriber";
+  subscriber->startConnect(std::nullopt, std::nullopt);
+  ASSERT_TRUE(
+      waitFor(5s, [&]() { return subscriber->m_connackCode.has_value() || subscriber->m_closed; }));
+  ASSERT_EQ(am::connect_return_code::accepted, subscriber->m_connackCode);
+  subscriber->subscribe("LastWill");
+  ASSERT_TRUE(waitFor(5s, [&]() { return subscriber->m_subscribed; }));
+
+  // The production client connects with a last will configured and publishes an initial value.
   auto handler = make_unique<ClientHandler>();
-
   createClient(options, std::move(handler), "LastWill", "unavailable");
-
   ASSERT_TRUE(startClient());
-
   ASSERT_TRUE(m_client->isConnected());
 
-  auto client = mqtt::make_async_client(m_agentTestHelper->m_ioContext.get(), "localhost", m_port);
-
-  client->set_client_id("cliendId1");
-  client->set_clean_session(true);
-  client->set_keep_alive_sec(30);
-
-  bool connected = false;
-  client->set_connack_handler(
-      [&client, &connected](bool sp, mqtt::connect_return_code connack_return_code) {
-        if (connack_return_code == mqtt::connect_return_code::accepted)
-        {
-          auto packid = client->acquire_unique_packet_id();
-
-          client->async_subscribe(packid, "LastWill", MQTT_NS::qos::at_most_once,
-                                  [](MQTT_NS::error_code ec) { EXPECT_FALSE(ec); });
-          connected = true;
-        }
-        else
-        {
-          EXPECT_TRUE(false) << "unexpected return code";
-        }
-        return true;
-      });
-
-  bool received = false;
-  string expected;
-  client->set_publish_handler(
-      [&expected, &received](mqtt::optional<std::uint16_t> packet_id, mqtt::publish_options pubopts,
-                             mqtt::buffer topic_name, mqtt::buffer contents) {
-        received = true;
-        expected = contents;
-        return true;
-      });
-
-  bool closed {false};
-  client->set_close_handler([&closed] {
-    closed = true;
-    return true;
-  });
-
-  client->async_connect([](mqtt::error_code ec) { ASSERT_FALSE(ec) << "CAnnot connect"; });
-  ASSERT_TRUE(waitFor(5s, [&connected]() { return connected; }));
-
   m_client->publish("LastWill", "available");
-  ASSERT_TRUE(waitFor(5s, [&received]() { return received; }));
-  ASSERT_EQ("available", expected);
+  ASSERT_TRUE(waitFor(5s, [&]() { return subscriber->received("LastWill", "available"); }));
 
-  auto will = m_server->getWill();
-  ASSERT_TRUE(will);
-  ASSERT_EQ("LastWill", will->topic());
-  ASSERT_EQ("unavailable", will->message());
+  // A client that connects with a will and then drops the connection without a DISCONNECT must
+  // cause the broker to deliver its will to the subscriber.
+  auto willClient = make_shared<TcpClient>(m_agentTestHelper->m_ioContext, "127.0.0.1", m_port);
+  willClient->m_clientId = "will-client";
+  willClient->m_willTopic = "LastWill";
+  willClient->m_willPayload = "unavailable";
+  willClient->startConnect(std::nullopt, std::nullopt);
+  ASSERT_TRUE(
+      waitFor(5s, [&]() { return willClient->m_connackCode.has_value() || willClient->m_closed; }));
+  ASSERT_EQ(am::connect_return_code::accepted, willClient->m_connackCode);
 
-  client->async_disconnect();
-  waitFor(5s, [&closed]() { return closed; });
-  client.reset();
+  willClient->forceClose();
+  ASSERT_TRUE(waitFor(5s, [&]() { return subscriber->received("LastWill", "unavailable"); }));
 }

@@ -20,9 +20,6 @@
 #include <boost/log/trivial.hpp>
 #include <boost/uuid/name_generator_sha1.hpp>
 
-#include <mqtt/async_client.hpp>
-#include <mqtt/setup_log.hpp>
-
 #include "mtconnect/configuration/config_options.hpp"
 #include "mtconnect/device_model/device.hpp"
 #include "mtconnect/mqtt/mqtt_client_impl.hpp"
