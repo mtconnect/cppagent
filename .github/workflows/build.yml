@@ -68,7 +68,7 @@ jobs:
         echo $CTEST_OUTPUT_ON_FAILURE
               
     - name: Checkout Agent
-      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
     - name: Restore cached conan packages
       id: cache
@@ -127,7 +127,7 @@ jobs:
 
     - name: Attest build provenance
       if: ${{ startsWith(github.ref, 'refs/tags/') && matrix.shared == 'False' }}
-      uses: actions/attest-build-provenance@8beda2b7ed98355c0e97c0a63bec38ae472e66c4 # v4
+      uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
       with:
         subject-path: |
           ${{ env.ZIP_DIR }}/agent*.zip
@@ -184,7 +184,7 @@ jobs:
         sudo apt install -y build-essential cmake gcc-11 g++-11 python3 autoconf automake
       
     - name: Checkout Agent
-      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
     - name: Restore cached conan packages
       id: cache
@@ -289,7 +289,7 @@ jobs:
 
     - name: Attest build provenance
       if: ${{ startsWith(github.ref, 'refs/tags/') && matrix.shared == 'False' }}
-      uses: actions/attest-build-provenance@8beda2b7ed98355c0e97c0a63bec38ae472e66c4 # v4
+      uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
       with:
         subject-path: ${{ github.workspace }}/${{ steps.create_debian_package.outputs.file_name }}
 
@@ -321,7 +321,7 @@ jobs:
             
     steps:
     - name: Checkout Agent
-      uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
     - name: Restore cached conan packages
       id: cache
