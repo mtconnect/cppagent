@@ -221,7 +221,14 @@ class MTConnectAgentConan(ConanFile):
                                  'MQTT_STD_OPTIONAL',
                                  'MQTT_STD_STRING_VIEW',
                                  'MQTT_USE_LOG',
-                                 'BOOST_FILESYSTEM_VERSION=3']
+                                 'BOOST_FILESYSTEM_VERSION=3',
+                                 # asio is compiled once inside agent_lib
+                                 # (asio_src.cpp); every consumer TU that includes
+                                 # an asio header must agree on separate
+                                 # compilation, or it emits its own asio
+                                 # implementation and ends up with a second
+                                 # io_context service registry -> cross-module crash.
+                                 'BOOST_ASIO_SEPARATE_COMPILATION']
         if self.options.with_ruby:
             self.cpp_info.defines.append("WITH_RUBY=1")
         if self.options.without_ipv6:
@@ -229,6 +236,9 @@ class MTConnectAgentConan(ConanFile):
         if self.options.shared:
             self.cpp_info.defines.append("SHARED_AGENT_LIB=1")
             self.cpp_info.defines.append("BOOST_ALL_DYN_LINK")
+            # Import asio's single implementation from the shared agent_lib
+            # rather than re-emitting it in each consumer.
+            self.cpp_info.defines.append("BOOST_ASIO_DYN_LINK")
         
         if is_msvc(self):
             winver=str(self.options.winver)
