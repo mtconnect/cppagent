@@ -182,12 +182,27 @@ jobs:
             runner: ubuntu-26.04-arm
 
     steps:
+    - name: Add swap space
+      # The hosted runners have limited RAM and compiling the agent with
+      # tools.build:jobs=2 can exhaust it (OOM-killed builds). Add a large
+      # swapfile so the extra parallel compile jobs can run without being killed.
+      shell: bash
+      run: |
+        sudo swapoff -a || true
+        sudo rm -f /mnt/swapfile
+        sudo fallocate -l 12G /mnt/swapfile || sudo dd if=/dev/zero of=/mnt/swapfile bs=1M count=12288
+        sudo chmod 600 /mnt/swapfile
+        sudo mkswap /mnt/swapfile
+        sudo swapon /mnt/swapfile
+        swapon --show
+        free -h
+
     - name: Install dependencies
       shell: bash
       run: |
         sudo apt update
         sudo apt install -y build-essential cmake gcc-11 g++-11 python3 autoconf automake
-      
+
     - name: Checkout Agent
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -216,7 +231,7 @@ jobs:
       shell: bash
       run: |
         export CTEST_OUTPUT_ON_FAILURE=TRUE
-        conan create . --build=missing -pr conan/profiles/gcc -o '&:shared=${{ matrix.shared }}' -o '&:with_docs=False' -o '&:cpack=True' -o '&:cpack_name=dist' -o '&:cpack_destination=${{ github.workspace }}' -c "tools.build:jobs=1"
+        conan create . --build=missing -pr conan/profiles/gcc -o '&:shared=${{ matrix.shared }}' -o '&:with_docs=False' -o '&:cpack=True' -o '&:cpack_name=dist' -o '&:cpack_destination=${{ github.workspace }}' -c "tools.build:jobs=2"
 
     # CRA: emit a CycloneDX SBOM from the Conan graph (graph is warm here).
     - name: Generate CycloneDX SBOM
