@@ -367,25 +367,6 @@ if(MSVC)
         PROPERTY COMPILE_FLAGS "/Ob1")
     endif()
   endif()
-
-  # The modules including Beast required the /bigobj option in Windows
-  set_property(SOURCE
-    "${SOURCE_DIR}/mqtt/mqtt_client_impl.cpp"
-    "${SOURCE_DIR}/sink/mqtt_sink/mqtt_service.cpp"
-    "${SOURCE_DIR}/sink/mqtt_entity_sink/mqtt_entity_sink.cpp"
-    "${SOURCE_DIR}/sink/rest_sink/session_impl.cpp"
-    "${SOURCE_DIR}/source/adapter/mqtt/mqtt_adapter.cpp"
-    "${SOURCE_DIR}/source/adapter/mqtt/mqtt_broker_adapter.cpp"
-    "${SOURCE_DIR}/source/adapter/agent_adapter/agent_adapter.cpp"
-    "${SOURCE_DIR}/source/adapter/shdr/shdr_pipeline.cpp"
-    "${SOURCE_DIR}/source/adapter/adapter_pipeline.cpp"
-    "${SOURCE_DIR}/device_model/component.cpp"
-    "${SOURCE_DIR}/configuration/agent_config.cpp"
-    "${SOURCE_DIR}/sink/rest_sink/rest_service.cpp"
-    "${SOURCE_DIR}/ruby/embedded.cpp"
-    "${SOURCE_DIR}/pipeline/deliver.cpp"
-    "${SOURCE_DIR}/agent.cpp"
-    PROPERTY COMPILE_FLAGS "/bigobj")
 endif()
 
 if(SHARED_AGENT_LIB)
@@ -400,6 +381,15 @@ if(SHARED_AGENT_LIB)
     SHARED_AGENT_LIB)
 else()
   add_library(agent_lib STATIC ${AGENT_SOURCES})
+endif()
+
+# The Beast / async_mqtt template instantiations exceed the COFF section-count
+# limit without /bigobj, and Debug + shared builds (extra per-function debug and
+# dllexport sections) push even plain TUs over it. Apply /bigobj to the whole
+# library rather than a hand-maintained per-file list; it only enlarges the
+# object section capacity and has no runtime cost.
+if(MSVC)
+  target_compile_options(agent_lib PRIVATE /bigobj)
 endif()
 
 if(AGENT_PREFIX)
