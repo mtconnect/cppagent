@@ -127,8 +127,8 @@ protected:
     }
   }
 
-  template <typename Rep, typename Period>
-  bool waitFor(const chrono::duration<Rep, Period>& time, function<bool()> pred)
+  template <typename Rep, typename Period, typename Predicate>
+  bool waitFor(const chrono::duration<Rep, Period>& time, Predicate&& pred)
   {
     boost::asio::steady_timer timer(m_agentTestHelper->m_ioContext);
     timer.expires_after(time);
