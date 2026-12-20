@@ -274,6 +274,9 @@ namespace mtconnect {
 
         auto self = shared_from_this();
         derived().asyncHandshake([this, self](am::error_code ec) {
+          // [DIAG] temporary: trace underlying-handshake result (Windows operation_aborted hunt)
+          LOG(info) << "[DIAG] asyncHandshake complete: ec=" << ec.value()
+                    << " category=" << ec.category().name() << " msg=" << ec.message();
           if (!m_running)
             return;
 
@@ -299,6 +302,10 @@ namespace mtconnect {
           derived().getClient().async_start(
               am::force_move(packet),
               [this, self](am::error_code ec, std::optional<am::v3_1_1::connack_packet> connack) {
+                // [DIAG] temporary: trace async_start result (Windows operation_aborted hunt)
+                LOG(info) << "[DIAG] async_start complete: ec=" << ec.value()
+                          << " category=" << ec.category().name() << " msg=" << ec.message()
+                          << " connack=" << (connack ? "present" : "nullopt");
                 if (!m_running)
                   return;
 
