@@ -28,7 +28,7 @@
 
 # base image - ubuntu has amd64, arm64 etc.
 # 22.04 is the current long term support release, maintained until 2025-04.
-FROM ubuntu:24.04 AS os
+FROM ubuntu:26.04 AS os
 
 # tzinfo hangs without this
 ARG DEBIAN_FRONTEND='noninteractive'
@@ -42,7 +42,7 @@ FROM os AS build
 # limit cpus so don't run out of memory on local machine
 # symptom: get error - "c++: fatal error: Killed signal terminated program cc1plus"
 # can turn off if building in cloud
-ARG CONAN_CPU_COUNT=2
+ARG CONAN_CPU_COUNT=1
 ARG WITH_RUBY='True'
 
 # set some variables
