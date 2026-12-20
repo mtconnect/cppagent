@@ -160,6 +160,8 @@ set(AGENT_SOURCES
         "${SOURCE_DIR}/mqtt/mqtt_server.hpp"
         "${SOURCE_DIR}/mqtt/mqtt_client_impl.hpp"
         "${SOURCE_DIR}/mqtt/mqtt_server_impl.hpp"
+# src/mqtt SOURCE_FILES_ONLY
+        "${SOURCE_DIR}/mqtt/mqtt_client_impl.cpp"
   
 # src/observation HEADER_FILE_ONLY 
         
@@ -367,7 +369,8 @@ if(MSVC)
   endif()
 
   # The modules including Beast required the /bigobj option in Windows
-  set_property(SOURCE    
+  set_property(SOURCE
+    "${SOURCE_DIR}/mqtt/mqtt_client_impl.cpp"
     "${SOURCE_DIR}/sink/mqtt_sink/mqtt_service.cpp"
     "${SOURCE_DIR}/sink/mqtt_entity_sink/mqtt_entity_sink.cpp"
     "${SOURCE_DIR}/sink/rest_sink/session_impl.cpp"

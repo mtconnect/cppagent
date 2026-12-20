@@ -419,6 +419,11 @@ namespace mtconnect {
       using base::base;
       using client_t = am::client<am::protocol_version::v3_1_1, am::protocol::mqtt>;
 
+      // Defined out-of-line in mqtt_client_impl.cpp so the async_mqtt client
+      // instantiation (and its debug info) is emitted once instead of in every
+      // TU that constructs this type. See extern template declarations below.
+      ~MqttTcpClient();
+
       /// @brief Get a shared pointer to this
       /// @return shared pointer to this
       shared_ptr<MqttTcpClient> getptr()
@@ -447,12 +452,15 @@ namespace mtconnect {
     };
 
     /// @brief Create an Mqtt TLS Client
-    class MqttTlsClient : public MqttClientImpl<MqttTlsClient>
+    class AGENT_LIB_API MqttTlsClient : public MqttClientImpl<MqttTlsClient>
     {
     public:
       using base = MqttClientImpl<MqttTlsClient>;
       using base::base;
       using client_t = am::client<am::protocol_version::v3_1_1, am::protocol::mqtts>;
+
+      // Out-of-line (mqtt_client_impl.cpp); see extern template declarations below.
+      ~MqttTlsClient();
 
       /// @brief Get a shared pointer to this
       /// @return shared pointer to this
@@ -506,12 +514,15 @@ namespace mtconnect {
     };
 
     /// @brief Create an Mqtt WebSocket Client
-    class MqttWSClient : public MqttClientImpl<MqttWSClient>
+    class AGENT_LIB_API MqttWSClient : public MqttClientImpl<MqttWSClient>
     {
     public:
       using base = MqttClientImpl<MqttWSClient>;
       using base::base;
       using client_t = am::client<am::protocol_version::v3_1_1, am::protocol::ws>;
+
+      // Out-of-line (mqtt_client_impl.cpp); see extern template declarations below.
+      ~MqttWSClient();
 
       /// @brief Get a shared pointer to this
       /// @return shared pointer to this
@@ -541,12 +552,15 @@ namespace mtconnect {
     };
 
     /// @brief Create an Mqtt TLS WebSocket Client
-    class MqttTlsWSClient : public MqttClientImpl<MqttTlsWSClient>
+    class AGENT_LIB_API MqttTlsWSClient : public MqttClientImpl<MqttTlsWSClient>
     {
     public:
       using base = MqttClientImpl<MqttTlsWSClient>;
       using base::base;
       using client_t = am::client<am::protocol_version::v3_1_1, am::protocol::wss>;
+
+      // Out-of-line (mqtt_client_impl.cpp); see extern template declarations below.
+      ~MqttTlsWSClient();
 
       /// @brief Get a shared pointer to this
       /// @return shared pointer to this
@@ -589,6 +603,16 @@ namespace mtconnect {
       bool m_tlsConfigured {false};
       std::unique_ptr<client_t> m_client;
     };
+
+    // Instantiate the async_mqtt-heavy MqttClientImpl<> once, in
+    // mqtt_client_impl.cpp, rather than in every TU that includes this header.
+    // Without this, the full async_mqtt/Boost.Asio template instantiation (with
+    // debug info) is duplicated across all 7 TUs that construct these clients,
+    // which pushes the Debug agent_lib past the 4 GB COFF limit (LNK1248) on MSVC.
+    extern template class AGENT_LIB_API MqttClientImpl<MqttTcpClient>;
+    extern template class AGENT_LIB_API MqttClientImpl<MqttTlsClient>;
+    extern template class AGENT_LIB_API MqttClientImpl<MqttWSClient>;
+    extern template class AGENT_LIB_API MqttClientImpl<MqttTlsWSClient>;
 
   }  // namespace mqtt_client
 }  // namespace mtconnect
