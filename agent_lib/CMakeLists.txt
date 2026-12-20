@@ -162,7 +162,12 @@ set(AGENT_SOURCES
         "${SOURCE_DIR}/mqtt/mqtt_server_impl.hpp"
 # src/mqtt SOURCE_FILES_ONLY
         "${SOURCE_DIR}/mqtt/mqtt_client_impl.cpp"
-  
+
+# Boost.Asio separate-compilation TU: gives the whole process a single Asio
+# implementation / service registry so a shared agent_lib.dll and its consumers
+# do not each get their own copy of Asio's per-module global state.
+        "${SOURCE_DIR}/asio_src.cpp"
+
 # src/observation HEADER_FILE_ONLY 
         
         "${SOURCE_DIR}/observation/change_observer.hpp"
@@ -378,7 +383,11 @@ if(SHARED_AGENT_LIB)
   target_compile_definitions(
     agent_lib
     PUBLIC
-    SHARED_AGENT_LIB)
+    SHARED_AGENT_LIB
+    # Export Asio's single implementation (see asio_src.cpp) from agent_lib.dll
+    # and import it in every consumer, so the whole process shares one Asio
+    # service registry across the DLL boundary.
+    BOOST_ASIO_DYN_LINK)
 else()
   add_library(agent_lib STATIC ${AGENT_SOURCES})
 endif()
@@ -440,6 +449,9 @@ target_compile_definitions(
     MQTT_STD_STRING_VIEW
     MQTT_USE_LOG
     BOOST_FILESYSTEM_VERSION=3
+    # Asio implementation is compiled once in asio_src.cpp; every TU that
+    # includes an Asio header must agree on this or the ODR is violated.
+    BOOST_ASIO_SEPARATE_COMPILATION
     )
 
 if(WITH_RUBY)
