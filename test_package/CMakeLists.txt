@@ -206,7 +206,11 @@ macro(add_agent_test AGENT_TEST_NAME ADD_TEST_HELPER SUB_FOLDER)
     gtest_discover_tests(${AGENT_TEST_NAME}_test DISCOVERY_MODE PRE_TEST
       PROPERTIES ENVIRONMENT "MALLOC_PERTURB_=85")
   else()
-    gtest_discover_tests(${AGENT_TEST_NAME}_test DISCOVERY_MODE PRE_TEST)
+    # Windows: cold-loading the large agent_lib.dll plus its many dependency
+    # DLLs makes test-exe discovery startup slow, so allow more than the 5s
+    # gtest_discover_tests default before declaring a discovery timeout.
+    gtest_discover_tests(${AGENT_TEST_NAME}_test DISCOVERY_MODE PRE_TEST
+      DISCOVERY_TIMEOUT 20)
   endif()
 
   if(MSVC AND ${ARGC} GREATER 3)
