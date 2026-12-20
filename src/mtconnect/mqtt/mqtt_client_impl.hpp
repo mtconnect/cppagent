@@ -609,10 +609,15 @@ namespace mtconnect {
     // Without this, the full async_mqtt/Boost.Asio template instantiation (with
     // debug info) is duplicated across all 7 TUs that construct these clients,
     // which pushes the Debug agent_lib past the 4 GB COFF limit (LNK1248) on MSVC.
-    extern template class AGENT_LIB_API MqttClientImpl<MqttTcpClient>;
-    extern template class AGENT_LIB_API MqttClientImpl<MqttTlsClient>;
-    extern template class AGENT_LIB_API MqttClientImpl<MqttWSClient>;
-    extern template class AGENT_LIB_API MqttClientImpl<MqttTlsWSClient>;
+    //
+    // No AGENT_LIB_API here: on the extern-template declarations the macro would
+    // expand to __declspec(dllexport) while building the shared agent_lib, which
+    // MSVC rejects as incompatible with `extern` (C4910). The export is carried
+    // solely by the explicit instantiation definitions in mqtt_client_impl.cpp.
+    extern template class MqttClientImpl<MqttTcpClient>;
+    extern template class MqttClientImpl<MqttTlsClient>;
+    extern template class MqttClientImpl<MqttWSClient>;
+    extern template class MqttClientImpl<MqttTlsWSClient>;
 
   }  // namespace mqtt_client
 }  // namespace mtconnect
