@@ -369,27 +369,25 @@ if(SHARED_AGENT_LIB AND MSVC)
     ${agent_dlls}
     "$<TARGET_FILE_DIR:agent_test>/"
     COMMAND_EXPAND_LISTS)
-elseif(MSVC)
-  # Static Windows build: the test plugins are loaded with LoadLibrary at
-  # runtime, and the adapter plugin pulls in a runtime dependency DLL that
-  # config_test itself does not import. Without that DLL beside config_test,
-  # LoadLibrary fails with "The specified module could not be found"
-  # (error 126) and the ConfigTest.dynamic_load_adapter_* tests fail. Stage
-  # each plugin's runtime DLL dependencies next to config_test. The
-  # generator-expression guard turns the command into a no-op when a plugin
-  # has no runtime DLLs, so the copy is never invoked with an empty source
-  # list (e.g. on fully static configurations such as the x86 build).
-  add_custom_command(TARGET config_test POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E
-      $<IF:$<BOOL:$<TARGET_RUNTIME_DLLS:adapter_plugin_test>>,copy_if_different,true>
-      "$<TARGET_RUNTIME_DLLS:adapter_plugin_test>"
-      "$<TARGET_FILE_DIR:config_test>/"
-    COMMAND_EXPAND_LISTS)
-  add_custom_command(TARGET config_test POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E
-      $<IF:$<BOOL:$<TARGET_RUNTIME_DLLS:sink_plugin_test>>,copy_if_different,true>
-      "$<TARGET_RUNTIME_DLLS:sink_plugin_test>"
-      "$<TARGET_FILE_DIR:config_test>/"
-    COMMAND_EXPAND_LISTS)
+endif()
+
+if(MSVC)
+  # The ConfigTest.dynamic_load_* tests LoadLibrary the test plugins at runtime
+  # from config_test's directory. The adapter plugin pulls in runtime
+  # dependency DLLs (agent_lib and the boost DLLs reached through the pipeline)
+  # that config_test itself does not import. Without those DLLs beside
+  # config_test, LoadLibrary fails with "The specified module could not be
+  # found" (error 126) and the dynamic_load_adapter_* tests fail. This happens
+  # in the shared build; in a fully static build the guards below make each
+  # copy a no-op because the plugins have no runtime DLLs. Stage config_test's
+  # own runtime DLLs and each plugin's runtime DLLs next to config_test.
+  foreach(dep_target config_test adapter_plugin_test sink_plugin_test)
+    add_custom_command(TARGET config_test POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E
+        $<IF:$<BOOL:$<TARGET_RUNTIME_DLLS:${dep_target}>>,copy_if_different,true>
+        "$<TARGET_RUNTIME_DLLS:${dep_target}>"
+        "$<TARGET_FILE_DIR:config_test>/"
+      COMMAND_EXPAND_LISTS)
+  endforeach()
 endif()
 		     
