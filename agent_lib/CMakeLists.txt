@@ -408,7 +408,13 @@ if(SHARED_AGENT_LIB)
   target_compile_definitions(
     agent_lib
     PRIVATE
-    AGENT_BUILD_SHARED_LIB)
+    AGENT_BUILD_SHARED_LIB
+    # agent_lib.dll is the module that defines Asio (asio_src.cpp), so its own
+    # TUs must see BOOST_ASIO_DECL as dllexport, not dllimport. Without this
+    # every agent_lib TU imports symbols defined in the same image (LNK4217).
+    # Consumers still get only BOOST_ASIO_DYN_LINK and import them. Defined
+    # empty to match asio/impl/src.hpp's own #define (avoids C4005).
+    BOOST_ASIO_SOURCE=)
   target_compile_definitions(
     agent_lib
     PUBLIC
