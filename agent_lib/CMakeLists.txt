@@ -379,7 +379,10 @@ find_package(miniz REQUIRED)
 ## configure a header file to pass some of the CMake settings to the source code
 configure_file("${SOURCE_DIR}/version.h.in" "${PROJECT_BINARY_DIR}/agent_lib/mtconnect/version.h")
 
-set(AGENT_LIB_HEADERS ${AGENT_SOURCES})
+# Install the MQTT headers in static builds too, where MQTT_SOURCES live in
+# agent_mqtt rather than AGENT_SOURCES; packaged consumers still include them.
+set(AGENT_LIB_HEADERS ${AGENT_SOURCES} ${MQTT_SOURCES})
+list(REMOVE_DUPLICATES AGENT_LIB_HEADERS)
 list(FILTER AGENT_LIB_HEADERS INCLUDE REGEX "\\.(h|hpp|ipp)$")
 set(AGENT_LIB_SOURCES ${AGENT_SOURCES})
 list(FILTER AGENT_LIB_SOURCES INCLUDE REGEX "\\.(c|cpp)$")

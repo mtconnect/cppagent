@@ -209,10 +209,15 @@ class MTConnectAgentConan(ConanFile):
         self.cpp_info.includedirs = ['include']
         self.cpp_info.libdirs = ['lib']
         self.cpp_info.bindirs = ['bin']
-        output_name = 'agent_lib'
-        if self.options.agent_prefix:
-            output_name = str(self.options.agent_prefix) + output_name
-        self.cpp_info.libs = [output_name]
+        prefix = str(self.options.agent_prefix) if self.options.agent_prefix else ''
+        # Static builds put MQTT/async_mqtt in a separate agent_mqtt archive
+        # (keeps agent_lib under the 4 GB COFF limit in Windows Debug). It
+        # depends on agent_lib, so it must come first for single-pass linkers.
+        # Shared builds compile MQTT into agent_lib and have no agent_mqtt.
+        if self.options.shared:
+            self.cpp_info.libs = [prefix + 'agent_lib']
+        else:
+            self.cpp_info.libs = [prefix + 'agent_mqtt', prefix + 'agent_lib']
 
         self.cpp_info.defines = ['MQTT_USE_TLS=ON',
                                  'MQTT_USE_WS=ON',
