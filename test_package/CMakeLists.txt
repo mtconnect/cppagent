@@ -173,6 +173,15 @@ else()
     )
 endif()
 
+# Static builds put MQTT/async_mqtt in a separate archive (agent_mqtt); link it
+# through the shared test library so the MQTT tests resolve their symbols.
+# Non-MQTT tests reference nothing in it and the linker dead-strips it, so
+# async_mqtt stays out of them. The target exists only in static development
+# builds; shared and packaged builds get MQTT from agent_lib / the package.
+if(TARGET agent_mqtt)
+  target_link_libraries(agent_test_lib PUBLIC agent_mqtt)
+endif()
+
 target_compile_definitions(agent_test_lib PUBLIC ${COMMON_DEFINITIONS})
 target_clangtidy_setup(agent_test_lib)
 target_clangformat_setup(agent_test_lib)

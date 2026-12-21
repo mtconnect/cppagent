@@ -34,6 +34,14 @@ target_link_libraries(
   $<$<PLATFORM_ID:Windows>:shlwapi>
   )
 
+# Static builds: pull in the separate MQTT archive so the anchor reference in
+# cppagent.cpp registers the MQTT factories. Shared builds get MQTT from
+# agent_lib.dll (its static initializers run at load), so this target does not
+# exist there.
+if(TARGET agent_mqtt)
+  target_link_libraries(agent PUBLIC agent_mqtt)
+endif()
+
 target_clangtidy_setup(agent)
 
 

@@ -69,12 +69,14 @@ set(AGENT_SOURCES
         "${SOURCE_DIR}/configuration/hook_manager.hpp"
         "${SOURCE_DIR}/configuration/parser.hpp"
         "${SOURCE_DIR}/configuration/service.hpp"
+        "${SOURCE_DIR}/configuration/plugin_registry.hpp"
 
 # src/configuration SOURCE_FILES_ONLY
   
         "${SOURCE_DIR}/configuration/agent_config.cpp"
         "${SOURCE_DIR}/configuration/parser.cpp"
         "${SOURCE_DIR}/configuration/service.cpp"
+        "${SOURCE_DIR}/configuration/plugin_registry.cpp"
 
 # src/device_model HEADER_FILE_ONLY
 
@@ -153,15 +155,11 @@ set(AGENT_SOURCES
         "${SOURCE_DIR}/entity/xml_parser.cpp"
         "${SOURCE_DIR}/entity/xml_printer.cpp"
 
-# src/mqtt HEADER_FILE_ONLY
-
-        "${SOURCE_DIR}/mqtt/mqtt_authorization.hpp"
-        "${SOURCE_DIR}/mqtt/mqtt_client.hpp"
-        "${SOURCE_DIR}/mqtt/mqtt_server.hpp"
-        "${SOURCE_DIR}/mqtt/mqtt_client_impl.hpp"
-        "${SOURCE_DIR}/mqtt/mqtt_server_impl.hpp"
-# src/mqtt SOURCE_FILES_ONLY
-        "${SOURCE_DIR}/mqtt/mqtt_client_impl.cpp"
+# NOTE: MQTT / async_mqtt sources (src/mqtt, src/source/adapter/mqtt,
+# src/sink/mqtt_sink, src/sink/mqtt_entity_sink) are intentionally NOT listed
+# here. They are collected in MQTT_SOURCES below and, for static builds, built
+# into a separate agent_mqtt archive so agent_lib.lib stays under the 4 GB COFF
+# limit in Debug. For shared builds they are appended back into agent_lib.
 
 # Boost.Asio separate-compilation TU: gives the whole process a single Asio
 # implementation / service registry so a shared agent_lib.dll and its consumers
@@ -244,8 +242,6 @@ set(AGENT_SOURCES
         "${SOURCE_DIR}/source/adapter/agent_adapter/https_session.hpp"
         "${SOURCE_DIR}/source/adapter/agent_adapter/session.hpp"
         "${SOURCE_DIR}/source/adapter/agent_adapter/session_impl.hpp"
-        "${SOURCE_DIR}/source/adapter/mqtt/mqtt_adapter.hpp"
-        "${SOURCE_DIR}/source/adapter/mqtt/mqtt_broker_adapter.hpp"
         "${SOURCE_DIR}/source/adapter/shdr/connector.hpp"
         "${SOURCE_DIR}/source/adapter/shdr/shdr_adapter.hpp"
         "${SOURCE_DIR}/source/adapter/shdr/shdr_pipeline.hpp"
@@ -256,8 +252,6 @@ set(AGENT_SOURCES
 # src/source SOURCE_FILES_ONLY
         
         "${SOURCE_DIR}/source/adapter/adapter_pipeline.cpp"
-        "${SOURCE_DIR}/source/adapter/mqtt/mqtt_adapter.cpp"
-        "${SOURCE_DIR}/source/adapter/mqtt/mqtt_broker_adapter.cpp"
         "${SOURCE_DIR}/source/adapter/shdr/connector.cpp"
         "${SOURCE_DIR}/source/adapter/shdr/shdr_adapter.cpp"
         "${SOURCE_DIR}/source/adapter/shdr/shdr_pipeline.cpp"
@@ -275,19 +269,19 @@ set(AGENT_SOURCES
 
 # src/sink/mqtt_sink HEADER_FILE_ONLY
 
-	"${SOURCE_DIR}/sink/mqtt_sink/mqtt_service.hpp"
+	# (moved to MQTT_SOURCES)
 
 #src/sink/mqtt_sink SOURCE_FILES_ONLY
 
-	"${SOURCE_DIR}/sink/mqtt_sink/mqtt_service.cpp"
+	# (moved to MQTT_SOURCES)
         
 # src/sink/mqtt_entity_sink HEADER_FILE_ONLY
 
-        "${SOURCE_DIR}/sink/mqtt_entity_sink/mqtt_entity_sink.hpp"
+        # (moved to MQTT_SOURCES)
 
 #src/sink/mqtt_entity_sink SOURCE_FILES_ONLY
 
-        "${SOURCE_DIR}/sink/mqtt_entity_sink/mqtt_entity_sink.cpp"
+        # (moved to MQTT_SOURCES)
         
 # src/sink/rest_sink HEADER_FILE_ONLY
         
@@ -340,6 +334,38 @@ if(WITH_RUBY)
 #SOURCE_FILES_ONLY
         "${SOURCE_DIR}/ruby/embedded.cpp"
     )
+endif()
+
+# MQTT / async_mqtt sources. async_mqtt's template instantiations dominate the
+# object-code size; in a static Debug build they push agent_lib.lib past the
+# 4 GB COFF archive limit (LNK1248). For static builds they are compiled into a
+# separate agent_mqtt archive (created after agent_lib, below) so neither
+# archive exceeds the limit. For shared builds they are folded back into
+# agent_lib.dll (one image, well under its 2 GB limit, and no second DLL export
+# surface). The core no longer references MQTT (see plugin_registry /
+# register_mqtt), so the two archives separate cleanly: agent_mqtt depends on
+# agent_lib, never the reverse.
+set(MQTT_SOURCES
+        "${SOURCE_DIR}/mqtt/mqtt_authorization.hpp"
+        "${SOURCE_DIR}/mqtt/mqtt_client.hpp"
+        "${SOURCE_DIR}/mqtt/mqtt_server.hpp"
+        "${SOURCE_DIR}/mqtt/mqtt_client_impl.hpp"
+        "${SOURCE_DIR}/mqtt/mqtt_server_impl.hpp"
+        "${SOURCE_DIR}/mqtt/register_mqtt.hpp"
+        "${SOURCE_DIR}/mqtt/mqtt_client_impl.cpp"
+        "${SOURCE_DIR}/mqtt/register_mqtt.cpp"
+        "${SOURCE_DIR}/source/adapter/mqtt/mqtt_adapter.hpp"
+        "${SOURCE_DIR}/source/adapter/mqtt/mqtt_broker_adapter.hpp"
+        "${SOURCE_DIR}/source/adapter/mqtt/mqtt_adapter.cpp"
+        "${SOURCE_DIR}/source/adapter/mqtt/mqtt_broker_adapter.cpp"
+        "${SOURCE_DIR}/sink/mqtt_sink/mqtt_service.hpp"
+        "${SOURCE_DIR}/sink/mqtt_sink/mqtt_service.cpp"
+        "${SOURCE_DIR}/sink/mqtt_entity_sink/mqtt_entity_sink.hpp"
+        "${SOURCE_DIR}/sink/mqtt_entity_sink/mqtt_entity_sink.cpp"
+  )
+
+if(SHARED_AGENT_LIB)
+  list(APPEND AGENT_SOURCES ${MQTT_SOURCES})
 endif()
 
 find_package(Boost REQUIRED)
@@ -399,6 +425,24 @@ endif()
 # object section capacity and has no runtime cost.
 if(MSVC)
   target_compile_options(agent_lib PRIVATE /bigobj)
+endif()
+
+# Static builds only: MQTT/async_mqtt in its own archive (see MQTT_SOURCES).
+# agent_mqtt links agent_lib PUBLIC-ly and so inherits its include directories,
+# compile features, Asio separate-compilation and MQTT defines. Consumers that
+# need MQTT link agent_mqtt; those that do not dead-strip it, so agent_lib-only
+# binaries (e.g. config_test) never pull in async_mqtt. In shared builds MQTT is
+# compiled into agent_lib above and this target is not created.
+if(NOT SHARED_AGENT_LIB)
+  add_library(agent_mqtt STATIC ${MQTT_SOURCES})
+  target_link_libraries(agent_mqtt PUBLIC agent_lib async_mqtt::async_mqtt)
+  if(MSVC)
+    target_compile_options(agent_mqtt PRIVATE /bigobj)
+  endif()
+  if(AGENT_PREFIX)
+    set_target_properties(agent_mqtt PROPERTIES OUTPUT_NAME "${AGENT_PREFIX}agent_mqtt")
+  endif()
+  install(TARGETS agent_mqtt ARCHIVE COMPONENT Development)
 endif()
 
 if(AGENT_PREFIX)
