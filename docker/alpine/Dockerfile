@@ -28,7 +28,7 @@
 # os
 # ---------------------------------------------------------------------
 
-# base image - alpine 3.23
+# base image - alpine 3.24
 FROM alpine:3.24 AS os
 
 # ---------------------------------------------------------------------
@@ -42,6 +42,8 @@ FROM os AS build
 # can turn off if building in cloud
 ARG CONAN_CPU_COUNT=1
 ARG WITH_RUBY='True'
+# Provided automatically by buildx for each target platform (amd64, arm64, ...).
+ARG TARGETARCH
 
 # set some variables
 ENV HOME='/root'
@@ -67,6 +69,11 @@ RUN  apk --update add \
     && python3 -m venv /python/conan \
     && . /python/conan/bin/activate \
     && PIP_ROOT_USER_ACTION='ignore' pip install conan
+
+# libquadmath is only packaged on x86. Boost.Charconv (required transitively by
+# Boost.Locale, which Boost.Log pulls in) links -lquadmath on amd64; aarch64
+# neither ships the package nor needs it. Install it only on amd64.
+RUN if [ "$TARGETARCH" = "amd64" ]; then apk add --no-cache libquadmath; fi
 
 # make an agent directory and cd into it
 WORKDIR /root/agent
@@ -122,6 +129,12 @@ LABEL author='mtconnect' description='MTConnect C++ Agent'
 # --create-home creates a home folder, ie /home/<username>
 ARG UID=1000
 ARG GID=1000
+# buildx target platform; libquadmath is only available/needed on amd64.
+ARG TARGETARCH
+
+# The amd64 agent binary links libquadmath.so.0 at runtime (via Boost.Charconv,
+# pulled in by Boost.Locale). aarch64 neither ships nor needs it.
+RUN if [ "$TARGETARCH" = "amd64" ]; then apk add --no-cache libquadmath; fi
 
 # install dependencies
 RUN  apk update \
