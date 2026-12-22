@@ -1,26 +1,29 @@
-# build docker image and push to docker hub
-
-# note: this won't work because the cross-platform build takes around 10h,
-# but github limits us to 6h.
-# so need to build it locally and push to docker hub.
-# see Dockerfile for instructions.
-
+# Build the agent and demo Docker images and push multi-arch manifests to Docker Hub.
+#
+# Each architecture of the AGENT image is built on its own NATIVE runner
+# (amd64 on ubuntu-latest, arm64 on ubuntu-24.04-arm) and pushed by digest; a
+# merge job then assembles the multi-arch manifest. This avoids QEMU emulation
+# of the agent's C++ build, which was too slow to fit GitHub's 6h job limit.
+#
+# The DEMO image is FROM mtconnect/agent and only layers ruby + data files on
+# top (no compilation), so QEMU cost is negligible; it is still built for both
+# platforms in a single job, after the agent manifest has been pushed so its
+# FROM resolves to the freshly-pushed image.
+#
+# Note: ubuntu-24.04-arm (GitHub-hosted arm64) is free for public repositories.
+#
 # needs github secrets set for -
 #   DOCKERHUB_USERNAME - ie mtconnect
 #   DOCKERHUB_TOKEN - token for that account
-
-# Set VERSION below before building.
-# See CMakeLists.txt for the current version.
-# Note: this will tag the image with that version, as well as 'latest'.
+#
+# Tags each image with the version (from the vX.Y.Z.W git tag), the X.Y major
+# alias, and 'latest'. See CMakeLists.txt for the current version.
 
 name: Build Docker image
 
-env:
-  PLATFORMS: linux/amd64,linux/arm64
-
 # when to run workflow
 on:
-  # # run on push or pull tags request events for the master branch
+  # run on push of version tags
   push:
     tags:
       - "v*.*.*"
@@ -28,41 +31,48 @@ on:
   # allows you to run this workflow manually from the actions tab
   workflow_dispatch:
 
-# a workflow run has one or more jobs that can run sequentially or in parallel
 jobs:
-  # this workflow contains a single job called "build"
-  build:
+  # Derive the version tags once and share them with the other jobs.
+  prepare:
     # Do not build if it is an RC build
     if: ${{ ! contains(github.ref_name, 'RC') }}
-    
-    # the type of runner that the job will run on
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      major: ${{ steps.v.outputs.major }}
+    steps:
+      - name: Derive version tags
+        id: v
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          echo "version=$(echo "$REF_NAME" | sed 's/^v//')" >> "$GITHUB_OUTPUT"
+          echo "major=$(echo "$REF_NAME" | sed -E 's/^v([0-9]+)\.([0-9]+)\..+/\1.\2/')" >> "$GITHUB_OUTPUT"
+
+  # Build each architecture of the agent image on a native runner and push by
+  # digest (no tags yet). The two legs run in parallel; the manifest is
+  # assembled in merge-agent.
+  build-agent:
+    needs: prepare
+    if: ${{ ! contains(github.ref_name, 'RC') }}
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read       # checkout
-      id-token: write      # OIDC for attestations
-      attestations: write  # write build-provenance / SBOM attestations
     strategy:
-      max-parallel: 1
+      fail-fast: false
       matrix:
         include:
-          - dockerfile: docker/alpine/Dockerfile
-            name: agent
-          - dockerfile: demo/Dockerfile
-            name: demo
+          - arch: amd64
+            platform: linux/amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            platform: linux/arm64
+            runner: ubuntu-24.04-arm
 
-    # steps represent a sequence of tasks that will be executed as part of the job
     steps:
-      # checks-out your repository under $GITHUB_WORKSPACE
-      # see https://github.com/actions/checkout
       - name: Checkout Agent
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # the QEMU emulator lets us build for arm processors also
-      # see https://github.com/docker/setup-qemu-action
-      - name: Set up QEMU emulator
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-
-      # see https://github.com/docker/setup-buildx-action
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
@@ -71,56 +81,143 @@ jobs:
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
-      
-      - name: Remove leading v from the version
-        run: |
-          echo "VERSION=$(echo ${{ github.ref_name }} | sed 's/^v//')" >> $GITHUB_ENV
-          echo "MAJOR_VERSION=$(echo ${{ github.ref_name }} | sed -E 's/^v([0-9]+)\.([0-9]+)\..+/\1.\2/')" >> $GITHUB_ENV
-          
-      # see https://github.com/docker/build-push-action
-      - name: Build image and push to DockerHub
+
+      - name: Build and push agent by digest (${{ matrix.platform }})
         id: build
         uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
         with:
           context: .
-          file: ${{ matrix.dockerfile }}
-          platforms: ${{ env.PLATFORMS }}
+          file: docker/alpine/Dockerfile
+          platforms: ${{ matrix.platform }}
+          # Push a plain single-platform image by digest. The multi-arch
+          # manifest and the CRA attestations are produced in merge-agent, so
+          # BuildKit attestations are disabled here to keep each digest a clean
+          # single manifest that imagetools can assemble.
+          provenance: false
+          sbom: false
+          outputs: type=image,name=${{ secrets.DOCKERHUB_USERNAME }}/agent,push-by-digest=true,name-canonical=true,push=true
 
-          # docker hub user/repo:tag
-          tags: |
-            ${{ secrets.DOCKERHUB_USERNAME }}/${{ matrix.name }}:latest
-            ${{ secrets.DOCKERHUB_USERNAME }}/${{ matrix.name }}:${{ env.VERSION }}
-            ${{ secrets.DOCKERHUB_USERNAME }}/${{ matrix.name }}:${{ env.MAJOR_VERSION }}
-
-          # push to docker hub
-          push: true
-
-          # CRA: BuildKit provenance + SBOM attestations (agent image only).
-          provenance: ${{ matrix.name == 'agent' }}
-          sbom: ${{ matrix.name == 'agent' }}
-
-      # CRA: attest the agent image's build provenance and Conan-graph SBOM to
-      # the GitHub attestation store (verify with `gh attestation verify
-      # oci://docker.io/<user>/agent@<digest> --repo mtconnect/cppagent`).
-      - name: Extract CycloneDX SBOM from image
-        if: ${{ matrix.name == 'agent' }}
+      - name: Export digest
         run: |
-          cid=$(docker create --platform linux/amd64 "${{ secrets.DOCKERHUB_USERNAME }}/${{ matrix.name }}:${{ env.VERSION }}")
+          mkdir -p "${{ runner.temp }}/digests"
+          digest="${{ steps.build.outputs.digest }}"
+          touch "${{ runner.temp }}/digests/${digest#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digests-agent-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  # Assemble the agent multi-arch manifest from the per-arch digests, tag it,
+  # and write the CRA provenance/SBOM attestations against the final manifest
+  # digest (verify with `gh attestation verify
+  # oci://docker.io/<user>/agent@<digest> --repo mtconnect/cppagent`).
+  merge-agent:
+    needs: [prepare, build-agent]
+    if: ${{ ! contains(github.ref_name, 'RC') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read       # checkout
+      id-token: write      # OIDC for attestations
+      attestations: write  # write build-provenance / SBOM attestations
+    steps:
+      - name: Download digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-agent-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Login to DockerHub
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Create and push agent manifest
+        working-directory: ${{ runner.temp }}/digests
+        env:
+          IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/agent
+          VERSION: ${{ needs.prepare.outputs.version }}
+          MAJOR: ${{ needs.prepare.outputs.major }}
+        run: |
+          docker buildx imagetools create \
+            -t "$IMAGE:latest" \
+            -t "$IMAGE:$VERSION" \
+            -t "$IMAGE:$MAJOR" \
+            $(printf "$IMAGE@sha256:%s " *)
+
+      - name: Capture manifest digest
+        id: manifest
+        env:
+          IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/agent
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          echo "digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{.Manifest.Digest}}')" >> "$GITHUB_OUTPUT"
+
+      - name: Extract CycloneDX SBOM from image
+        env:
+          IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/agent
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          cid=$(docker create --platform linux/amd64 "$IMAGE:$VERSION")
           docker cp "$cid:/usr/share/mtconnect/agent.cdx.json" agent.cdx.json
           docker rm "$cid"
           test -s agent.cdx.json
 
       - name: Attest image provenance
-        if: ${{ matrix.name == 'agent' }}
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
         with:
-          subject-name: docker.io/${{ secrets.DOCKERHUB_USERNAME }}/${{ matrix.name }}
-          subject-digest: ${{ steps.build.outputs.digest }}
+          subject-name: docker.io/${{ secrets.DOCKERHUB_USERNAME }}/agent
+          subject-digest: ${{ steps.manifest.outputs.digest }}
 
       - name: Attest image SBOM
-        if: ${{ matrix.name == 'agent' }}
         uses: actions/attest-sbom@36590ecaf038d6630c74f2da259095627d52ac11 # v4
         with:
-          subject-name: docker.io/${{ secrets.DOCKERHUB_USERNAME }}/${{ matrix.name }}
-          subject-digest: ${{ steps.build.outputs.digest }}
+          subject-name: docker.io/${{ secrets.DOCKERHUB_USERNAME }}/agent
+          subject-digest: ${{ steps.manifest.outputs.digest }}
           sbom-path: agent.cdx.json
+
+  # The demo image is FROM mtconnect/agent and only adds ruby + data files (no
+  # compilation), so QEMU cost is negligible. Build it after the agent manifest
+  # exists so its FROM resolves to the freshly-pushed image.
+  build-demo:
+    needs: [prepare, merge-agent]
+    if: ${{ ! contains(github.ref_name, 'RC') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read       # checkout
+    steps:
+      - name: Checkout Agent
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # the QEMU emulator lets us build the arm leg of the (compile-free) demo
+      - name: Set up QEMU emulator
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Login to DockerHub
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build demo image and push to DockerHub
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5
+        with:
+          context: .
+          file: demo/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ secrets.DOCKERHUB_USERNAME }}/demo:latest
+            ${{ secrets.DOCKERHUB_USERNAME }}/demo:${{ needs.prepare.outputs.version }}
+            ${{ secrets.DOCKERHUB_USERNAME }}/demo:${{ needs.prepare.outputs.major }}
