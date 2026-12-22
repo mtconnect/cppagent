@@ -18,6 +18,7 @@
 #include <boost/asio.hpp>
 #include "mtconnect/agent.hpp"
 #include "mtconnect/configuration/agent_config.hpp"
+#include "mtconnect/mqtt/register_mqtt.hpp"
 
 #include <fcntl.h>
 #include <sys/stat.h>

@@ -181,6 +181,15 @@ else()
     )
 endif()
 
+# Static builds put MQTT/async_mqtt in a separate archive (agent_mqtt); link it
+# through the shared test library so the MQTT tests resolve their symbols.
+# Non-MQTT tests reference nothing in it and the linker dead-strips it, so
+# async_mqtt stays out of them. The target exists only in static development
+# builds; shared and packaged builds get MQTT from agent_lib / the package.
+if(TARGET agent_mqtt)
+  target_link_libraries(agent_test_lib PUBLIC agent_mqtt)
+endif()
+
 target_compile_definitions(agent_test_lib PUBLIC ${COMMON_DEFINITIONS})
 agent_target_pch_reuse(agent_test_lib)
 target_clangtidy_setup(agent_test_lib)
@@ -216,7 +225,11 @@ macro(add_agent_test AGENT_TEST_NAME ADD_TEST_HELPER SUB_FOLDER)
     gtest_discover_tests(${AGENT_TEST_NAME}_test DISCOVERY_MODE PRE_TEST
       PROPERTIES ENVIRONMENT "MALLOC_PERTURB_=85")
   else()
-    gtest_discover_tests(${AGENT_TEST_NAME}_test DISCOVERY_MODE PRE_TEST)
+    # Windows: cold-loading the large agent_lib.dll plus its many dependency
+    # DLLs makes test-exe discovery startup slow, so allow more than the 5s
+    # gtest_discover_tests default before declaring a discovery timeout.
+    gtest_discover_tests(${AGENT_TEST_NAME}_test DISCOVERY_MODE PRE_TEST
+      DISCOVERY_TIMEOUT 20)
   endif()
 
   if(MSVC AND ${ARGC} GREATER 3)
@@ -375,5 +388,25 @@ if(SHARED_AGENT_LIB AND MSVC)
     ${agent_dlls}
     "$<TARGET_FILE_DIR:agent_test>/"
     COMMAND_EXPAND_LISTS)
+endif()
+
+if(MSVC)
+  # The ConfigTest.dynamic_load_* tests LoadLibrary the test plugins at runtime
+  # from config_test's directory. The adapter plugin pulls in runtime
+  # dependency DLLs (agent_lib and the boost DLLs reached through the pipeline)
+  # that config_test itself does not import. Without those DLLs beside
+  # config_test, LoadLibrary fails with "The specified module could not be
+  # found" (error 126) and the dynamic_load_adapter_* tests fail. This happens
+  # in the shared build; in a fully static build the guards below make each
+  # copy a no-op because the plugins have no runtime DLLs. Stage config_test's
+  # own runtime DLLs and each plugin's runtime DLLs next to config_test.
+  foreach(dep_target config_test adapter_plugin_test sink_plugin_test)
+    add_custom_command(TARGET config_test POST_BUILD
+      COMMAND ${CMAKE_COMMAND} -E
+        $<IF:$<BOOL:$<TARGET_RUNTIME_DLLS:${dep_target}>>,copy_if_different,true>
+        "$<TARGET_RUNTIME_DLLS:${dep_target}>"
+        "$<TARGET_FILE_DIR:config_test>/"
+      COMMAND_EXPAND_LISTS)
+  endforeach()
 endif()
 		     
