@@ -617,14 +617,21 @@ namespace mtconnect {
     // debug info) is duplicated across all 7 TUs that construct these clients,
     // which pushes the Debug agent_lib past the 4 GB COFF limit (LNK1248) on MSVC.
     //
-    // No AGENT_LIB_API here: on the extern-template declarations the macro would
-    // expand to __declspec(dllexport) while building the shared agent_lib, which
-    // MSVC rejects as incompatible with `extern` (C4910). The export is carried
-    // solely by the explicit instantiation definitions in mqtt_client_impl.cpp.
+    // No AGENT_LIB_API here: the export is carried solely by the explicit
+    // instantiation definitions in mqtt_client_impl.cpp.
+    //
+    // Skipped while building the shared agent_lib itself: the concrete clients
+    // above are AGENT_LIB_API, and exporting a class implicitly dllexports its
+    // MqttClientImpl<> base, which MSVC then rejects as incompatible with
+    // `extern` (C4910). There the derived-class export instantiates the base in
+    // each TU anyway, so the extern declarations would save nothing. Static
+    // builds (where the 4 GB limit applies) and DLL consumers keep them.
+#if !defined(AGENT_BUILD_SHARED_LIB)
     extern template class MqttClientImpl<MqttTcpClient>;
     extern template class MqttClientImpl<MqttTlsClient>;
     extern template class MqttClientImpl<MqttWSClient>;
     extern template class MqttClientImpl<MqttTlsWSClient>;
+#endif
 
   }  // namespace mqtt_client
 }  // namespace mtconnect
