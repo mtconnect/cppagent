@@ -26,7 +26,6 @@ namespace mtconnect {
   namespace fs = boost::filesystem;
 
   static const string g_unavailable("UNAVAILABLE");
-  static const string g_available("AVAILABLE");
 
   void Agent::initialize(pipeline::PipelineContextPtr context)
   {
