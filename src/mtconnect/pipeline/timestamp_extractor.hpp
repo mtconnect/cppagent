@@ -172,16 +172,18 @@ namespace mtconnect::pipeline {
 
     EntityPtr operator()(entity::EntityPtr&& ptr) override
     {
-      TimestampedPtr res;
+      auto tokens = std::dynamic_pointer_cast<Tokens>(ptr);
+      // The transform is guarded by TypeGuard<Tokens>, so ptr is always a Tokens.
+      // Build res up front so none of the branches below can dereference a null
+      // Timestamped pointer.
+      TimestampedPtr res = std::make_shared<Timestamped>(*tokens);
       std::optional<std::string> token;
-      if (auto tokens = std::dynamic_pointer_cast<Tokens>(ptr);
-          tokens && tokens->m_tokens.size() > 0)
+      if (tokens->m_tokens.size() > 0)
       {
-        res = std::make_shared<Timestamped>(*tokens);
         token = res->m_tokens.front();
         res->m_tokens.pop_front();
       }
-      else if (ptr->hasProperty("timestamp"))
+      else if (res->hasProperty("timestamp"))
       {
         token = res->maybeGet<std::string>("timestamp");
         if (token)

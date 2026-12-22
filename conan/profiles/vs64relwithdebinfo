@@ -1,0 +1,15 @@
+include(default)
+
+[settings]
+compiler=msvc
+compiler.cppstd=20
+arch=x86_64
+compiler.runtime=static
+compiler.runtime_type=Release
+build_type=RelWithDebInfo
+
+[platform_tool_requires]
+cmake/>4.3
+
+[replace_tool_requires]
+cmake/*: cmake/>4.3

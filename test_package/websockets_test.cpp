@@ -570,16 +570,19 @@ TEST_F(WebsocketsTest, should_not_process_requests_after_session_is_closed)
   m_context.run_for(50ms);
 
   m_client->startRead();
-  for (auto msg : {R"({"id":"2","request":"probe"})"s, "not json"s})
-  {
-    asio::spawn(
-        m_context,
-        [this, msg](asio::yield_context yield) {
-          beast::error_code ec;
+  // Write both messages from a single coroutine so the async_writes run one after another. Two
+  // concurrent async_writes on the same websocket stream violate Beast's single-writer rule and
+  // trip its soft_mutex assertion in debug builds.
+  asio::spawn(
+      m_context,
+      [this](asio::yield_context yield) {
+        beast::error_code ec;
+        for (auto msg : {R"({"id":"2","request":"probe"})"s, "not json"s})
+        {
           m_client->m_stream.async_write(asio::buffer(msg), yield[ec]);
-        },
-        boost::asio::detached);
-  }
+        }
+      },
+      boost::asio::detached);
 
   m_client->waitFor(1s, [this]() { return m_client->m_done; });
 

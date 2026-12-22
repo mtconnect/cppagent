@@ -69,12 +69,14 @@ set(AGENT_SOURCES
         "${SOURCE_DIR}/configuration/hook_manager.hpp"
         "${SOURCE_DIR}/configuration/parser.hpp"
         "${SOURCE_DIR}/configuration/service.hpp"
+        "${SOURCE_DIR}/configuration/plugin_registry.hpp"
 
 # src/configuration SOURCE_FILES_ONLY
   
         "${SOURCE_DIR}/configuration/agent_config.cpp"
         "${SOURCE_DIR}/configuration/parser.cpp"
         "${SOURCE_DIR}/configuration/service.cpp"
+        "${SOURCE_DIR}/configuration/plugin_registry.cpp"
 
 # src/device_model HEADER_FILE_ONLY
 
@@ -153,14 +155,17 @@ set(AGENT_SOURCES
         "${SOURCE_DIR}/entity/xml_parser.cpp"
         "${SOURCE_DIR}/entity/xml_printer.cpp"
 
-# src/mqtt HEADER_FILE_ONLY
+# NOTE: MQTT / async_mqtt sources (src/mqtt, src/source/adapter/mqtt,
+# src/sink/mqtt_sink, src/sink/mqtt_entity_sink) are intentionally NOT listed
+# here. They are collected in MQTT_SOURCES below and, for static builds, built
+# into a separate agent_mqtt archive so agent_lib.lib stays under the 4 GB COFF
+# limit in Debug. For shared builds they are appended back into agent_lib.
 
-        "${SOURCE_DIR}/mqtt/mqtt_authorization.hpp"
-        "${SOURCE_DIR}/mqtt/mqtt_client.hpp"
-        "${SOURCE_DIR}/mqtt/mqtt_server.hpp"
-        "${SOURCE_DIR}/mqtt/mqtt_client_impl.hpp"
-        "${SOURCE_DIR}/mqtt/mqtt_server_impl.hpp"
-  
+# Boost.Asio separate-compilation TU: gives the whole process a single Asio
+# implementation / service registry so a shared agent_lib.dll and its consumers
+# do not each get their own copy of Asio's per-module global state.
+        "${SOURCE_DIR}/asio_src.cpp"
+
 # src/observation HEADER_FILE_ONLY 
         
         "${SOURCE_DIR}/observation/change_observer.hpp"
@@ -237,8 +242,6 @@ set(AGENT_SOURCES
         "${SOURCE_DIR}/source/adapter/agent_adapter/https_session.hpp"
         "${SOURCE_DIR}/source/adapter/agent_adapter/session.hpp"
         "${SOURCE_DIR}/source/adapter/agent_adapter/session_impl.hpp"
-        "${SOURCE_DIR}/source/adapter/mqtt/mqtt_adapter.hpp"
-        "${SOURCE_DIR}/source/adapter/mqtt/mqtt_broker_adapter.hpp"
         "${SOURCE_DIR}/source/adapter/shdr/connector.hpp"
         "${SOURCE_DIR}/source/adapter/shdr/shdr_adapter.hpp"
         "${SOURCE_DIR}/source/adapter/shdr/shdr_pipeline.hpp"
@@ -249,8 +252,6 @@ set(AGENT_SOURCES
 # src/source SOURCE_FILES_ONLY
         
         "${SOURCE_DIR}/source/adapter/adapter_pipeline.cpp"
-        "${SOURCE_DIR}/source/adapter/mqtt/mqtt_adapter.cpp"
-        "${SOURCE_DIR}/source/adapter/mqtt/mqtt_broker_adapter.cpp"
         "${SOURCE_DIR}/source/adapter/shdr/connector.cpp"
         "${SOURCE_DIR}/source/adapter/shdr/shdr_adapter.cpp"
         "${SOURCE_DIR}/source/adapter/shdr/shdr_pipeline.cpp"
@@ -268,19 +269,19 @@ set(AGENT_SOURCES
 
 # src/sink/mqtt_sink HEADER_FILE_ONLY
 
-	"${SOURCE_DIR}/sink/mqtt_sink/mqtt_service.hpp"
+	# (moved to MQTT_SOURCES)
 
 #src/sink/mqtt_sink SOURCE_FILES_ONLY
 
-	"${SOURCE_DIR}/sink/mqtt_sink/mqtt_service.cpp"
+	# (moved to MQTT_SOURCES)
         
 # src/sink/mqtt_entity_sink HEADER_FILE_ONLY
 
-        "${SOURCE_DIR}/sink/mqtt_entity_sink/mqtt_entity_sink.hpp"
+        # (moved to MQTT_SOURCES)
 
 #src/sink/mqtt_entity_sink SOURCE_FILES_ONLY
 
-        "${SOURCE_DIR}/sink/mqtt_entity_sink/mqtt_entity_sink.cpp"
+        # (moved to MQTT_SOURCES)
         
 # src/sink/rest_sink HEADER_FILE_ONLY
         
@@ -335,18 +336,53 @@ if(WITH_RUBY)
     )
 endif()
 
+# MQTT / async_mqtt sources. async_mqtt's template instantiations dominate the
+# object-code size; in a static Debug build they push agent_lib.lib past the
+# 4 GB COFF archive limit (LNK1248). For static builds they are compiled into a
+# separate agent_mqtt archive (created after agent_lib, below) so neither
+# archive exceeds the limit. For shared builds they are folded back into
+# agent_lib.dll (one image, well under its 2 GB limit, and no second DLL export
+# surface). The core no longer references MQTT (see plugin_registry /
+# register_mqtt), so the two archives separate cleanly: agent_mqtt depends on
+# agent_lib, never the reverse.
+set(MQTT_SOURCES
+        "${SOURCE_DIR}/mqtt/mqtt_authorization.hpp"
+        "${SOURCE_DIR}/mqtt/mqtt_client.hpp"
+        "${SOURCE_DIR}/mqtt/mqtt_server.hpp"
+        "${SOURCE_DIR}/mqtt/mqtt_client_impl.hpp"
+        "${SOURCE_DIR}/mqtt/mqtt_server_impl.hpp"
+        "${SOURCE_DIR}/mqtt/register_mqtt.hpp"
+        "${SOURCE_DIR}/mqtt/mqtt_client_impl.cpp"
+        "${SOURCE_DIR}/mqtt/register_mqtt.cpp"
+        "${SOURCE_DIR}/source/adapter/mqtt/mqtt_adapter.hpp"
+        "${SOURCE_DIR}/source/adapter/mqtt/mqtt_broker_adapter.hpp"
+        "${SOURCE_DIR}/source/adapter/mqtt/mqtt_adapter.cpp"
+        "${SOURCE_DIR}/source/adapter/mqtt/mqtt_broker_adapter.cpp"
+        "${SOURCE_DIR}/sink/mqtt_sink/mqtt_service.hpp"
+        "${SOURCE_DIR}/sink/mqtt_sink/mqtt_service.cpp"
+        "${SOURCE_DIR}/sink/mqtt_entity_sink/mqtt_entity_sink.hpp"
+        "${SOURCE_DIR}/sink/mqtt_entity_sink/mqtt_entity_sink.cpp"
+  )
+
+if(SHARED_AGENT_LIB)
+  list(APPEND AGENT_SOURCES ${MQTT_SOURCES})
+endif()
+
 find_package(Boost REQUIRED)
 find_package(LibXml2 REQUIRED)
 find_package(date REQUIRED)
 find_package(OpenSSL REQUIRED)
-find_package(mqtt_cpp REQUIRED)
+find_package(async_mqtt REQUIRED)
 find_package(RapidJSON REQUIRED)
 find_package(miniz REQUIRED)
 
 ## configure a header file to pass some of the CMake settings to the source code
 configure_file("${SOURCE_DIR}/version.h.in" "${PROJECT_BINARY_DIR}/agent_lib/mtconnect/version.h")
 
-set(AGENT_LIB_HEADERS ${AGENT_SOURCES})
+# Install the MQTT headers in static builds too, where MQTT_SOURCES live in
+# agent_mqtt rather than AGENT_SOURCES; packaged consumers still include them.
+set(AGENT_LIB_HEADERS ${AGENT_SOURCES} ${MQTT_SOURCES})
+list(REMOVE_DUPLICATES AGENT_LIB_HEADERS)
 list(FILTER AGENT_LIB_HEADERS INCLUDE REGEX "\\.(h|hpp|ipp)$")
 set(AGENT_LIB_SOURCES ${AGENT_SOURCES})
 list(FILTER AGENT_LIB_SOURCES INCLUDE REGEX "\\.(c|cpp)$")
@@ -365,24 +401,6 @@ if(MSVC)
         PROPERTY COMPILE_FLAGS "/Ob1")
     endif()
   endif()
-
-  # The modules including Beast required the /bigobj option in Windows
-  set_property(SOURCE    
-    "${SOURCE_DIR}/sink/mqtt_sink/mqtt_service.cpp"
-    "${SOURCE_DIR}/sink/mqtt_entity_sink/mqtt_entity_sink.cpp"
-    "${SOURCE_DIR}/sink/rest_sink/session_impl.cpp"
-    "${SOURCE_DIR}/source/adapter/mqtt/mqtt_adapter.cpp"
-    "${SOURCE_DIR}/source/adapter/mqtt/mqtt_broker_adapter.cpp"
-    "${SOURCE_DIR}/source/adapter/agent_adapter/agent_adapter.cpp"
-    "${SOURCE_DIR}/source/adapter/shdr/shdr_pipeline.cpp"
-    "${SOURCE_DIR}/source/adapter/adapter_pipeline.cpp"
-    "${SOURCE_DIR}/device_model/component.cpp"
-    "${SOURCE_DIR}/configuration/agent_config.cpp"
-    "${SOURCE_DIR}/sink/rest_sink/rest_service.cpp"
-    "${SOURCE_DIR}/ruby/embedded.cpp"
-    "${SOURCE_DIR}/pipeline/deliver.cpp"
-    "${SOURCE_DIR}/agent.cpp"
-    PROPERTY COMPILE_FLAGS "/bigobj")
 endif()
 
 if(SHARED_AGENT_LIB)
@@ -390,13 +408,50 @@ if(SHARED_AGENT_LIB)
   target_compile_definitions(
     agent_lib
     PRIVATE
-    AGENT_BUILD_SHARED_LIB)
+    AGENT_BUILD_SHARED_LIB
+    # agent_lib.dll is the module that defines Asio (asio_src.cpp), so its own
+    # TUs must see BOOST_ASIO_DECL as dllexport, not dllimport. Without this
+    # every agent_lib TU imports symbols defined in the same image (LNK4217).
+    # Consumers still get only BOOST_ASIO_DYN_LINK and import them. Defined
+    # empty to match asio/impl/src.hpp's own #define (avoids C4005).
+    BOOST_ASIO_SOURCE=)
   target_compile_definitions(
     agent_lib
     PUBLIC
-    SHARED_AGENT_LIB)
+    SHARED_AGENT_LIB
+    # Export Asio's single implementation (see asio_src.cpp) from agent_lib.dll
+    # and import it in every consumer, so the whole process shares one Asio
+    # service registry across the DLL boundary.
+    BOOST_ASIO_DYN_LINK)
 else()
   add_library(agent_lib STATIC ${AGENT_SOURCES})
+endif()
+
+# The Beast / async_mqtt template instantiations exceed the COFF section-count
+# limit without /bigobj, and Debug + shared builds (extra per-function debug and
+# dllexport sections) push even plain TUs over it. Apply /bigobj to the whole
+# library rather than a hand-maintained per-file list; it only enlarges the
+# object section capacity and has no runtime cost.
+if(MSVC)
+  target_compile_options(agent_lib PRIVATE /bigobj)
+endif()
+
+# Static builds only: MQTT/async_mqtt in its own archive (see MQTT_SOURCES).
+# agent_mqtt links agent_lib PUBLIC-ly and so inherits its include directories,
+# compile features, Asio separate-compilation and MQTT defines. Consumers that
+# need MQTT link agent_mqtt; those that do not dead-strip it, so agent_lib-only
+# binaries (e.g. config_test) never pull in async_mqtt. In shared builds MQTT is
+# compiled into agent_lib above and this target is not created.
+if(NOT SHARED_AGENT_LIB)
+  add_library(agent_mqtt STATIC ${MQTT_SOURCES})
+  target_link_libraries(agent_mqtt PUBLIC agent_lib async_mqtt::async_mqtt)
+  if(MSVC)
+    target_compile_options(agent_mqtt PRIVATE /bigobj)
+  endif()
+  if(AGENT_PREFIX)
+    set_target_properties(agent_mqtt PROPERTIES OUTPUT_NAME "${AGENT_PREFIX}agent_mqtt")
+  endif()
+  install(TARGETS agent_mqtt ARCHIVE COMPONENT Development)
 endif()
 
 if(AGENT_PREFIX)
@@ -415,7 +470,7 @@ target_link_libraries(
   agent_lib
   PUBLIC
   boost::boost LibXml2::LibXml2 date::date openssl::openssl
-  mqtt_cpp::mqtt_cpp 
+  async_mqtt::async_mqtt
   rapidjson BZip2::BZip2 miniz::miniz
   
   $<$<PLATFORM_ID:Linux>:pthread>
@@ -447,6 +502,9 @@ target_compile_definitions(
     MQTT_STD_STRING_VIEW
     MQTT_USE_LOG
     BOOST_FILESYSTEM_VERSION=3
+    # Asio implementation is compiled once in asio_src.cpp; every TU that
+    # includes an Asio header must agree on this or the ODR is violated.
+    BOOST_ASIO_SEPARATE_COMPILATION
     )
 
 if(WITH_RUBY)

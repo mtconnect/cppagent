@@ -16,16 +16,18 @@
 //
 
 #include <boost/algorithm/string.hpp>
-#include <boost/beast/ssl.hpp>
 #include <boost/log/trivial.hpp>
 #include <boost/uuid/name_generator_sha1.hpp>
 
 #include <chrono>
 #include <inttypes.h>
-#include <mqtt/async_client.hpp>
-#include <mqtt/setup_log.hpp>
-#include <mqtt/will.hpp>
+#include <memory>
 #include <random>
+
+#include <async_mqtt/all.hpp>
+#include <async_mqtt/asio_bind/predefined_layer/mqtts.hpp>
+#include <async_mqtt/asio_bind/predefined_layer/ws.hpp>
+#include <async_mqtt/asio_bind/predefined_layer/wss.hpp>
 
 #include "mqtt_client.hpp"
 #include "mtconnect/configuration/config_options.hpp"
@@ -43,26 +45,16 @@ namespace mtconnect {
 
   /// @brief MQTT Cient namespace
   namespace mqtt_client {
-    template <typename... Ts>
-    using mqtt_client_ptr = decltype(mqtt::make_async_client(std::declval<Ts>()...));
-    template <typename... Ts>
-    using mqtt_tls_client_ptr = decltype(mqtt::make_tls_async_client(std::declval<Ts>()...));
-    template <typename... Ts>
-    using mqtt_client_ws_ptr = decltype(mqtt::make_async_client_ws(std::declval<Ts>()...));
-    template <typename... Ts>
-    using mqtt_tls_client_ws_ptr = decltype(mqtt::make_tls_async_client_ws(std::declval<Ts>()...));
-
-    using mqtt_client = mqtt_client_ptr<boost::asio::io_context&, std::string, std::uint16_t,
-                                        mqtt::protocol_version>;
-    using mqtt_tls_client = mqtt_tls_client_ptr<boost::asio::io_context&, std::string,
-                                                std::uint16_t, mqtt::protocol_version>;
-    using mqtt_tls_client_ws =
-        mqtt_tls_client_ws_ptr<boost::asio::io_context&, std::string, std::uint16_t, std::string,
-                               mqtt::protocol_version>;
-    using mqtt_client_ws = mqtt_client_ws_ptr<boost::asio::io_context&, std::string, std::uint16_t,
-                                              std::string, mqtt::protocol_version>;
+    namespace am = async_mqtt;
 
     /// @brief The Mqtt Client Source
+    ///
+    /// Ported from mqtt_cpp (handler-registration + push model) to async_mqtt
+    /// (redboltz/async_mqtt) which uses a pull model: build a CONNECT packet,
+    /// `async_start`, then pump incoming packets with an `async_recv` loop.
+    /// The `MqttClient` interface is preserved exactly so adapters, sinks and
+    /// the broker's loopback ingest are unaffected. The client speaks MQTT
+    /// v3.1.1, matching the wire behavior of the previous mqtt_cpp client.
     template <typename Derived>
     class MqttClientImpl : public MqttClient
     {
@@ -125,96 +117,6 @@ namespace mtconnect {
       {
         NAMED_SCOPE("MqttClient::start");
 
-        auto client = derived().getClient();
-
-        client->set_client_id(m_identity);
-        client->clean_session();
-        client->set_keep_alive_sec(10);
-
-        client->set_connack_handler([this](bool sp, mqtt::connect_return_code ec) {
-          if (!m_running)
-          {
-            return false;
-          }
-          else if (ec == mqtt::connect_return_code::accepted)
-          {
-            LOG(info) << "MQTT ConnAck: MQTT Connected";
-
-            if (m_handler && m_handler->m_connected)
-            {
-              m_handler->m_connected(shared_from_this());
-            }
-            else
-            {
-              LOG(debug) << "No connect handler, setting connected";
-              m_connected = true;
-            }
-          }
-          else
-          {
-            LOG(info) << "MQTT ConnAck: MQTT connection failed: " << ec;
-            disconnected();
-          }
-          return true;
-        });
-
-        client->set_close_handler([this]() {
-          LOG(info) << "MQTT " << m_url << ": connection closed";
-          // Queue on a strand
-          m_connected = false;
-          if (m_handler && m_handler->m_disconnected)
-            m_handler->m_disconnected(shared_from_this());
-
-          if (m_running)
-          {
-            disconnected();
-            return true;
-          }
-          else
-          {
-            return false;
-          }
-        });
-
-        client->set_error_handler([this](mqtt::error_code ec) {
-          LOG(error) << "error: " << ec.message();
-          m_connected = false;
-          if (m_running)
-            disconnected();
-        });
-
-        client->set_publish_handler([this](mqtt::optional<std::uint16_t> packet_id,
-                                           mqtt::publish_options pubopts, mqtt::buffer topic_name,
-                                           mqtt::buffer contents) {
-          if (packet_id)
-            LOG(debug) << "packet_id: " << *packet_id;
-          LOG(trace) << "topic_name: " << topic_name;
-          LOG(trace) << "contents: " << contents;
-
-          if (m_running)
-          {
-            receive(topic_name, contents);
-            return true;
-          }
-          else
-          {
-            return false;
-          }
-        });
-
-        if (m_willTopic && m_willPayload)
-        {
-          uint32_t will_expiry_interval = 1;
-          MQTT_NS::v5::properties ps {
-              MQTT_NS::v5::property::message_expiry_interval(will_expiry_interval),
-          };
-
-          mqtt::buffer topic(std::string_view(m_willTopic->c_str()));
-          mqtt::buffer payload(std::string_view(m_willPayload->c_str()));
-
-          client->set_will(mqtt::will(topic, payload, mqtt::retain::yes, mqtt::force_move(ps)));
-        }
-
         m_running = true;
         connect();
 
@@ -227,19 +129,21 @@ namespace mtconnect {
         if (m_running)
         {
           m_running = false;
-
+          m_connected = false;
           m_reconnectTimer.cancel();
-          auto client = derived().getClient();
-          auto url = m_url;
 
-          if (client)
+          // Move the client into the completion handler so it stays alive while
+          // the clean DISCONNECT is sent, then is destroyed (closing the socket).
+          // This avoids shared_from_this() during destruction.
+          if (derived().hasClient())
           {
-            client->async_disconnect(10s, [client, url](mqtt::error_code ec) {
-              LOG(warning) << url << " disconnected: " << ec.message();
-              client->set_close_handler(nullptr);
-            });
-
-            client.reset();
+            auto client = derived().releaseClient();
+            auto* raw = client.get();
+            auto url = m_url;
+            raw->async_disconnect(
+                [c = std::move(client), url](am::error_code ec) mutable {
+                  LOG(warning) << url << " disconnected: " << ec.message();
+                });
           }
         }
       }
@@ -252,24 +156,28 @@ namespace mtconnect {
         NAMED_SCOPE("MqttClientImpl::subscribe");
         if (!m_connected)
         {
-          LOG(debug) << "Not connected, cannot publish to " << topic;
+          LOG(debug) << "Not connected, cannot subscribe to " << topic;
           return false;
         }
 
         LOG(debug) << "Subscribing to topic: " << topic;
-        m_packetId = derived().getClient()->acquire_unique_packet_id();
-        derived().getClient()->async_subscribe(
-            m_packetId, topic.c_str(), mqtt::qos::at_least_once, [topic](mqtt::error_code ec) {
+
+        auto pid = derived().getClient().acquire_unique_packet_id();
+        if (!pid)
+        {
+          LOG(error) << "Subscribe failed: no packet id available for " << topic;
+          return false;
+        }
+
+        std::vector<am::topic_subopts> entries;
+        entries.emplace_back(topic, am::qos::at_least_once);
+        derived().getClient().async_subscribe(
+            am::v3_1_1::subscribe_packet {*pid, am::force_move(entries)},
+            [topic](am::error_code ec, auto) {
               if (ec)
-              {
                 LOG(error) << "Subscribe failed: " << topic << ": " << ec.message();
-                return false;
-              }
               else
-              {
                 LOG(debug) << "Subscribed to: " << topic;
-                return true;
-              }
             });
 
         return true;
@@ -282,49 +190,10 @@ namespace mtconnect {
       bool publish(const std::string& topic, const std::string& payload, bool retain = true,
                    QOS qos = QOS::at_least_once) override
       {
-        NAMED_SCOPE("MqttClientImpl::publish");
-        if (!m_connected)
-        {
-          LOG(debug) << "Not connected, cannot publish to " << topic;
-          return false;
-        }
-
-        mqtt::qos mqos;
-        switch (qos)
-        {
-          case QOS::at_most_once:
-            mqos = mqtt::qos::at_most_once;
-            break;
-
-          case QOS::at_least_once:
-            mqos = mqtt::qos::at_least_once;
-            break;
-
-          case QOS::exactly_once:
-            mqos = mqtt::qos::exactly_once;
-            break;
-        }
-
-        mqtt::retain mretain;
-        if (retain)
-          mretain = mqtt::retain::yes;
-        else
-          mretain = mqtt::retain::no;
-
-        m_packetId = derived().getClient()->acquire_unique_packet_id();
-        derived().getClient()->async_publish(
-            m_packetId, topic, payload, mqos | mretain, [topic](mqtt::error_code ec) {
-              if (ec)
-              {
-                LOG(error) << "MqttClientImpl::publish: Publish failed to topic " << topic << ": "
-                           << ec.message();
-              }
-            });
-
-        return true;
+        return doPublish(topic, payload, retain, qos, nullptr);
       }
 
-      /// @brief Publish Topic to the Mqtt Client
+      /// @brief Publish Topic to the Mqtt Client and call the async handler
       /// @param topic Publishing to the topic
       /// @param payload Publishing to the payload
       /// @return boolean either topic sucessfully connected and published
@@ -332,6 +201,27 @@ namespace mtconnect {
                         std::function<void(std::error_code)> callback, bool retain = true,
                         QOS qos = QOS::at_least_once) override
       {
+        return doPublish(topic, payload, retain, qos, std::move(callback));
+      }
+
+    protected:
+      static am::qos toQos(QOS qos)
+      {
+        switch (qos)
+        {
+          case QOS::at_most_once:
+            return am::qos::at_most_once;
+          case QOS::exactly_once:
+            return am::qos::exactly_once;
+          case QOS::at_least_once:
+          default:
+            return am::qos::at_least_once;
+        }
+      }
+
+      bool doPublish(const std::string& topic, const std::string& payload, bool retain, QOS qos,
+                     std::function<void(std::error_code)> callback)
+      {
         NAMED_SCOPE("MqttClientImpl::publish");
         if (!m_connected)
         {
@@ -339,68 +229,146 @@ namespace mtconnect {
           return false;
         }
 
-        mqtt::qos mqos;
-        switch (qos)
+        am::qos mqos = toQos(qos);
+        am::pub::opts opts {mqos};
+        opts |= retain ? am::pub::retain::yes : am::pub::retain::no;
+
+        auto onDone = [topic, callback](am::error_code ec, auto) {
+          if (ec)
+            LOG(error) << "MqttClientImpl::publish: Publish failed to topic " << topic << ": "
+                       << ec.message();
+          if (callback)
+            callback(ec);
+        };
+
+        if (mqos == am::qos::at_most_once)
         {
-          case QOS::at_most_once:
-            mqos = mqtt::qos::at_most_once;
-            break;
-
-          case QOS::at_least_once:
-            mqos = mqtt::qos::at_least_once;
-            break;
-
-          case QOS::exactly_once:
-            mqos = mqtt::qos::exactly_once;
-            break;
+          derived().getClient().async_publish(
+              am::v3_1_1::publish_packet {topic, payload, opts}, std::move(onDone));
         }
-
-        mqtt::retain mretain;
-        if (retain)
-          mretain = mqtt::retain::yes;
         else
-          mretain = mqtt::retain::no;
-
-        m_packetId = derived().getClient()->acquire_unique_packet_id();
-        derived().getClient()->async_publish(
-            m_packetId, topic, payload, mqos | mretain, [topic, callback](mqtt::error_code ec) {
-              if (ec)
-              {
-                LOG(error) << "MqttClientImpl::publish: Publish failed to topic " << topic << ": "
-                           << ec.message();
-              }
-              callback(ec);
-            });
+        {
+          auto pid = derived().getClient().acquire_unique_packet_id();
+          if (!pid)
+          {
+            LOG(error) << "Publish failed: no packet id available for " << topic;
+            return false;
+          }
+          derived().getClient().async_publish(
+              am::v3_1_1::publish_packet {*pid, topic, payload, opts}, std::move(onDone));
+        }
 
         return true;
       }
 
-    protected:
       void connect()
       {
+        NAMED_SCOPE("MqttClientImpl::connect");
+
         if (m_handler && m_handler->m_connecting)
           m_handler->m_connecting(shared_from_this());
 
-        derived().getClient()->set_clean_session(true);
-        derived().getClient()->async_connect([this](mqtt::error_code ec) {
+        // Build a fresh client for each connection attempt so reconnects start
+        // from a clean underlying transport.
+        derived().makeClient();
+
+        auto self = shared_from_this();
+        derived().asyncHandshake([this, self](am::error_code ec) {
+          // [DIAG] temporary: trace underlying-handshake result (Windows operation_aborted hunt)
+          LOG(debug) << "[DIAG] asyncHandshake complete: ec=" << ec.value()
+                    << " category=" << ec.category().name() << " msg=" << ec.message();
+          if (!m_running)
+            return;
+
           if (ec)
           {
             LOG(warning) << "MqttClientImpl::connect: cannot connect: " << ec.message()
                          << ", will retry";
-
             reconnect();
+            return;
           }
-          else
+
+          std::optional<am::will> will;
+          if (m_willTopic && m_willPayload)
           {
-            LOG(info) << "MqttClientImpl::connect: connected";
+            am::pub::opts willOpts {am::qos::at_least_once};
+            willOpts |= am::pub::retain::yes;
+            will.emplace(*m_willTopic, *m_willPayload, willOpts);
           }
+
+          am::v3_1_1::connect_packet packet {true, 10, m_identity, std::move(will), m_username,
+                                             m_password};
+
+          derived().getClient().async_start(
+              am::force_move(packet),
+              [this, self](am::error_code ec, std::optional<am::v3_1_1::connack_packet> connack) {
+                // [DIAG] temporary: trace async_start result (Windows operation_aborted hunt)
+                LOG(debug) << "[DIAG] async_start complete: ec=" << ec.value()
+                          << " category=" << ec.category().name() << " msg=" << ec.message()
+                          << " connack=" << (connack ? "present" : "nullopt");
+                if (!m_running)
+                  return;
+
+                if (!ec && connack && connack->code() == am::connect_return_code::accepted)
+                {
+                  LOG(info) << "MQTT ConnAck: MQTT Connected";
+
+                  if (m_handler && m_handler->m_connected)
+                  {
+                    m_handler->m_connected(self);
+                  }
+                  else
+                  {
+                    LOG(debug) << "No connect handler, setting connected";
+                    m_connected = true;
+                  }
+
+                  recvLoop();
+                }
+                else
+                {
+                  LOG(info) << "MQTT ConnAck: MQTT connection failed: " << ec.message();
+                  m_connected = false;
+                  disconnected();
+                }
+              });
         });
       }
 
-      void receive(mqtt::buffer& topic, mqtt::buffer& contents)
+      /// @brief Pull the next incoming PUBLISH/DISCONNECT and re-arm.
+      void recvLoop()
+      {
+        auto self = shared_from_this();
+        derived().getClient().async_recv([this, self](am::error_code ec, auto pv) {
+          if (ec)
+          {
+            LOG(info) << "MQTT " << m_url << ": connection closed: " << ec.message();
+            m_connected = false;
+            if (m_running)
+              disconnected();
+            return;
+          }
+
+          if (pv)
+          {
+            pv->visit(am::overload {[this](am::v3_1_1::publish_packet& p) {
+                                      LOG(trace) << "topic_name: " << p.topic();
+                                      if (m_running)
+                                        receive(std::string(p.topic()),
+                                                std::string(p.payload()));
+                                    },
+                                    [](auto&) {}});
+          }
+
+          if (m_running)
+            recvLoop();
+        });
+      }
+
+      void receive(const std::string& topic, const std::string& contents)
       {
         if (m_handler && m_handler->m_receive)
-          m_handler->m_receive(shared_from_this(), string(topic), string(contents));
+          m_handler->m_receive(shared_from_this(), topic, contents);
       }
 
       void disconnected()
@@ -416,9 +384,6 @@ namespace mtconnect {
           reconnect();
       }
 
-      /// <summary>
-      ///
-      /// </summary>
       void reconnect()
       {
         NAMED_SCOPE("MqttClientImpl::reconnect");
@@ -428,25 +393,16 @@ namespace mtconnect {
 
         LOG(info) << "Start reconnect timer";
 
-        // Set an expiry time relative to now.
         m_reconnectTimer.expires_after(m_connectInterval);
 
-        m_reconnectTimer.async_wait(boost::asio::bind_executor(
-            derived().getClient()->get_executor(), [this](const boost::system::error_code& error) {
-              if (error != boost::asio::error::operation_aborted)
-              {
-                LOG(info) << "MqttClientImpl::reconnect: reconnect now";
-
-                // Connect
-                derived().getClient()->async_connect([this](mqtt::error_code ec) {
-                  LOG(info) << "MqttClientImpl::reconnect async_connect callback: " << ec.message();
-                  if (ec && ec != boost::asio::error::operation_aborted)
-                  {
-                    reconnect();
-                  }
-                });
-              }
-            }));
+        auto self = shared_from_this();
+        m_reconnectTimer.async_wait([this, self](const boost::system::error_code& error) {
+          if (!error && m_running)
+          {
+            LOG(info) << "MqttClientImpl::reconnect: reconnect now";
+            connect();
+          }
+        });
       }
 
     protected:
@@ -455,8 +411,6 @@ namespace mtconnect {
       std::string m_host;
 
       unsigned int m_port {1883};
-
-      std::uint16_t m_packetId {0};
 
       std::optional<std::string> m_username;
       std::optional<std::string> m_password;
@@ -470,6 +424,13 @@ namespace mtconnect {
     public:
       using base = MqttClientImpl<MqttTcpClient>;
       using base::base;
+      using client_t = am::client<am::protocol_version::v3_1_1, am::protocol::mqtt>;
+
+      // Defined out-of-line in mqtt_client_impl.cpp so the async_mqtt client
+      // instantiation (and its debug info) is emitted once instead of in every
+      // TU that constructs this type. See extern template declarations below.
+      ~MqttTcpClient();
+
       /// @brief Get a shared pointer to this
       /// @return shared pointer to this
       shared_ptr<MqttTcpClient> getptr()
@@ -477,32 +438,37 @@ namespace mtconnect {
         return static_pointer_cast<MqttTcpClient>(shared_from_this());
       }
 
-      /// @brief Get the Mqtt TCP Client
-      /// @return pointer to the Mqtt TCP Client
-      auto& getClient()
+      client_t& makeClient()
       {
-        if (!m_client)
-        {
-          m_client = mqtt::make_async_client(m_ioContext, m_host, m_port);
-          if (m_username)
-            m_client->set_user_name(*m_username);
-          if (m_password)
-            m_client->set_password(*m_password);
-        }
+        m_client = std::make_unique<client_t>(m_ioContext.get_executor());
+        return *m_client;
+      }
+      client_t& getClient() { return *m_client; }
+      bool hasClient() const { return static_cast<bool>(m_client); }
+      std::unique_ptr<client_t> releaseClient() { return std::move(m_client); }
 
-        return m_client;
+      template <typename Handler>
+      void asyncHandshake(Handler&& handler)
+      {
+        m_client->async_underlying_handshake(m_host, std::to_string(m_port),
+                                             std::forward<Handler>(handler));
       }
 
     protected:
-      mqtt_client m_client;
+      std::unique_ptr<client_t> m_client;
     };
 
     /// @brief Create an Mqtt TLS Client
-    class MqttTlsClient : public MqttClientImpl<MqttTlsClient>
+    class AGENT_LIB_API MqttTlsClient : public MqttClientImpl<MqttTlsClient>
     {
     public:
       using base = MqttClientImpl<MqttTlsClient>;
       using base::base;
+      using client_t = am::client<am::protocol_version::v3_1_1, am::protocol::mqtts>;
+
+      // Out-of-line (mqtt_client_impl.cpp); see extern template declarations below.
+      ~MqttTlsClient();
+
       /// @brief Get a shared pointer to this
       /// @return shared pointer to this
       shared_ptr<MqttTlsClient> getptr()
@@ -510,87 +476,61 @@ namespace mtconnect {
         return static_pointer_cast<MqttTlsClient>(shared_from_this());
       }
 
-      /// @brief Get the Mqtt TLS Client
-      /// @return pointer to the Mqtt TLS Client
-      auto& getClient()
+      client_t& makeClient()
       {
-        if (!m_client)
-        {
-          m_client = mqtt::make_tls_async_client(m_ioContext, m_host, m_port);
-          if (m_username)
-            m_client->set_user_name(*m_username);
-          if (m_password)
-            m_client->set_password(*m_password);
+        configureTls();
+        m_client = std::make_unique<client_t>(m_ioContext.get_executor(), m_tlsContext);
+        return *m_client;
+      }
+      client_t& getClient() { return *m_client; }
+      bool hasClient() const { return static_cast<bool>(m_client); }
+      std::unique_ptr<client_t> releaseClient() { return std::move(m_client); }
 
-          auto cacert = GetOption<string>(m_options, configuration::MqttCaCert);
-          if (cacert)
-          {
-            m_client->get_ssl_context().load_verify_file(*cacert);
-          }
-
-          auto private_key = GetOption<string>(m_options, configuration::MqttPrivateKey);
-          auto cert = GetOption<string>(m_options, configuration::MqttCert);
-          if (private_key && cert)
-          {
-            m_client->get_ssl_context().set_verify_mode(boost::asio::ssl::verify_peer);
-            m_client->get_ssl_context().use_certificate_chain_file(*cert);
-            m_client->get_ssl_context().use_private_key_file(*private_key,
-                                                             boost::asio::ssl::context::pem);
-          }
-        }
-
-        return m_client;
+      template <typename Handler>
+      void asyncHandshake(Handler&& handler)
+      {
+        m_client->async_underlying_handshake(m_host, std::to_string(m_port),
+                                             std::forward<Handler>(handler));
       }
 
     protected:
-      mqtt_tls_client m_client;
-    };
-
-    /// @brief Create an Mqtt TLS WebSocket Client
-    class MqttTlsWSClient : public MqttClientImpl<MqttTlsWSClient>
-    {
-    public:
-      using base = MqttClientImpl<MqttTlsWSClient>;
-      using base::base;
-      /// @brief Get a shared pointer to this
-      /// @return shared pointer to this
-      shared_ptr<MqttTlsWSClient> getptr()
+      void configureTls()
       {
-        return static_pointer_cast<MqttTlsWSClient>(shared_from_this());
-      }
+        if (m_tlsConfigured)
+          return;
+        m_tlsConfigured = true;
 
-      /// @brief Get the Mqtt TLS WebSocket Client
-      /// @return pointer to the Mqtt TLS WebSocket Client
-      auto& getClient()
-      {
-        if (!m_client)
+        auto cacert = GetOption<string>(m_options, configuration::MqttCaCert);
+        if (cacert)
+          m_tlsContext.load_verify_file(*cacert);
+
+        auto private_key = GetOption<string>(m_options, configuration::MqttPrivateKey);
+        auto cert = GetOption<string>(m_options, configuration::MqttCert);
+        if (private_key && cert)
         {
-          m_client = mqtt::make_tls_async_client_ws(m_ioContext, m_host, m_port);
-          if (m_username)
-            m_client->set_user_name(*m_username);
-          if (m_password)
-            m_client->set_password(*m_password);
-
-          auto cacert = GetOption<string>(m_options, configuration::MqttCaCert);
-          if (cacert)
-          {
-            m_client->get_ssl_context().load_verify_file(*cacert);
-          }
+          m_tlsContext.set_verify_mode(boost::asio::ssl::verify_peer);
+          m_tlsContext.use_certificate_chain_file(*cert);
+          m_tlsContext.use_private_key_file(*private_key, boost::asio::ssl::context::pem);
         }
-
-        return m_client;
       }
 
-    protected:
-      mqtt_tls_client_ws m_client;
+      // m_tlsContext must outlive m_client (the ssl stream holds it by reference)
+      boost::asio::ssl::context m_tlsContext {boost::asio::ssl::context::tls};
+      bool m_tlsConfigured {false};
+      std::unique_ptr<client_t> m_client;
     };
 
-    /// @brief Create an Mqtt TLS WebSocket Client
-    class MqttWSClient : public MqttClientImpl<MqttWSClient>
+    /// @brief Create an Mqtt WebSocket Client
+    class AGENT_LIB_API MqttWSClient : public MqttClientImpl<MqttWSClient>
     {
     public:
       using base = MqttClientImpl<MqttWSClient>;
       using base::base;
+      using client_t = am::client<am::protocol_version::v3_1_1, am::protocol::ws>;
+
+      // Out-of-line (mqtt_client_impl.cpp); see extern template declarations below.
+      ~MqttWSClient();
+
       /// @brief Get a shared pointer to this
       /// @return shared pointer to this
       shared_ptr<MqttWSClient> getptr()
@@ -598,25 +538,93 @@ namespace mtconnect {
         return static_pointer_cast<MqttWSClient>(shared_from_this());
       }
 
-      /// @brief Get the Mqtt TLS WebSocket Client
-      /// @return pointer to the Mqtt TLS WebSocket Client
-      auto& getClient()
+      client_t& makeClient()
       {
-        if (!m_client)
-        {
-          m_client = mqtt::make_async_client_ws(m_ioContext, m_host, m_port);
-          if (m_username)
-            m_client->set_user_name(*m_username);
-          if (m_password)
-            m_client->set_password(*m_password);
-        }
+        m_client = std::make_unique<client_t>(m_ioContext.get_executor());
+        return *m_client;
+      }
+      client_t& getClient() { return *m_client; }
+      bool hasClient() const { return static_cast<bool>(m_client); }
+      std::unique_ptr<client_t> releaseClient() { return std::move(m_client); }
 
-        return m_client;
+      template <typename Handler>
+      void asyncHandshake(Handler&& handler)
+      {
+        m_client->async_underlying_handshake(m_host, std::to_string(m_port), "/",
+                                             std::forward<Handler>(handler));
       }
 
     protected:
-      mqtt_client_ws m_client;
+      std::unique_ptr<client_t> m_client;
     };
+
+    /// @brief Create an Mqtt TLS WebSocket Client
+    class AGENT_LIB_API MqttTlsWSClient : public MqttClientImpl<MqttTlsWSClient>
+    {
+    public:
+      using base = MqttClientImpl<MqttTlsWSClient>;
+      using base::base;
+      using client_t = am::client<am::protocol_version::v3_1_1, am::protocol::wss>;
+
+      // Out-of-line (mqtt_client_impl.cpp); see extern template declarations below.
+      ~MqttTlsWSClient();
+
+      /// @brief Get a shared pointer to this
+      /// @return shared pointer to this
+      shared_ptr<MqttTlsWSClient> getptr()
+      {
+        return static_pointer_cast<MqttTlsWSClient>(shared_from_this());
+      }
+
+      client_t& makeClient()
+      {
+        configureTls();
+        m_client = std::make_unique<client_t>(m_ioContext.get_executor(), m_tlsContext);
+        return *m_client;
+      }
+      client_t& getClient() { return *m_client; }
+      bool hasClient() const { return static_cast<bool>(m_client); }
+      std::unique_ptr<client_t> releaseClient() { return std::move(m_client); }
+
+      template <typename Handler>
+      void asyncHandshake(Handler&& handler)
+      {
+        m_client->async_underlying_handshake(m_host, std::to_string(m_port), "/",
+                                             std::forward<Handler>(handler));
+      }
+
+    protected:
+      void configureTls()
+      {
+        if (m_tlsConfigured)
+          return;
+        m_tlsConfigured = true;
+
+        auto cacert = GetOption<string>(m_options, configuration::MqttCaCert);
+        if (cacert)
+          m_tlsContext.load_verify_file(*cacert);
+      }
+
+      // m_tlsContext must outlive m_client (the ssl stream holds it by reference)
+      boost::asio::ssl::context m_tlsContext {boost::asio::ssl::context::tls};
+      bool m_tlsConfigured {false};
+      std::unique_ptr<client_t> m_client;
+    };
+
+    // Instantiate the async_mqtt-heavy MqttClientImpl<> once, in
+    // mqtt_client_impl.cpp, rather than in every TU that includes this header.
+    // Without this, the full async_mqtt/Boost.Asio template instantiation (with
+    // debug info) is duplicated across all 7 TUs that construct these clients,
+    // which pushes the Debug agent_lib past the 4 GB COFF limit (LNK1248) on MSVC.
+    //
+    // No AGENT_LIB_API here: on the extern-template declarations the macro would
+    // expand to __declspec(dllexport) while building the shared agent_lib, which
+    // MSVC rejects as incompatible with `extern` (C4910). The export is carried
+    // solely by the explicit instantiation definitions in mqtt_client_impl.cpp.
+    extern template class MqttClientImpl<MqttTcpClient>;
+    extern template class MqttClientImpl<MqttTlsClient>;
+    extern template class MqttClientImpl<MqttWSClient>;
+    extern template class MqttClientImpl<MqttTlsWSClient>;
 
   }  // namespace mqtt_client
 }  // namespace mtconnect

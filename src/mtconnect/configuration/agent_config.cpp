@@ -35,6 +35,7 @@
 #include <boost/property_tree/xml_parser.hpp>
 
 #include "config_expansion.hpp"
+#include "plugin_registry.hpp"
 #include "mtconnect/config.hpp"
 
 #ifdef __APPLE__
@@ -60,12 +61,8 @@
 #include "mtconnect/configuration/config_options.hpp"
 #include "mtconnect/device_model/device.hpp"
 #include "mtconnect/printer/xml_printer.hpp"
-#include "mtconnect/sink/mqtt_entity_sink/mqtt_entity_sink.hpp"
-#include "mtconnect/sink/mqtt_sink/mqtt_service.hpp"
 #include "mtconnect/sink/rest_sink/rest_service.hpp"
 #include "mtconnect/source/adapter/agent_adapter/agent_adapter.hpp"
-#include "mtconnect/source/adapter/mqtt/mqtt_adapter.hpp"
-#include "mtconnect/source/adapter/mqtt/mqtt_broker_adapter.hpp"
 #include "mtconnect/source/adapter/shdr/shdr_adapter.hpp"
 #include "mtconnect/version.h"
 
@@ -111,13 +108,16 @@ namespace mtconnect::configuration {
 
     bool success = false;
 
-    sink::mqtt_sink::MqttService::registerFactory(m_sinkFactory);
     sink::rest_sink::RestService::registerFactory(m_sinkFactory);
-    sink::mqtt_entity_sink::MqttEntitySink::registerFactory(m_sinkFactory);
     adapter::shdr::ShdrAdapter::registerFactory(m_sourceFactory);
-    adapter::mqtt_adapter::MqttAdapter::registerFactory(m_sourceFactory);
-    adapter::mqtt_adapter::MqttBrokerAdapter::registerFactory(m_sourceFactory);
     adapter::agent_adapter::AgentAdapter::registerFactory(m_sourceFactory);
+
+    // Register optional plugins (e.g. MQTT) that self-register through the
+    // plugin registry. Keeping their registration out of the core lets the
+    // linker dead-strip the plugin objects -- and heavy deps like async_mqtt --
+    // from binaries that do not reference them.
+    for (auto &registration : pluginRegistrations())
+      registration(*this);
 
 #if _WINDOWS
     char execPath[MAX_PATH];
@@ -230,7 +230,6 @@ namespace mtconnect::configuration {
 
     m_agent.reset();
 
-    m_initializers.clear();
 #ifdef WITH_RUBY
     m_ruby.reset();
 #endif
@@ -242,6 +241,14 @@ namespace mtconnect::configuration {
     m_logChannels.clear();
 
     logr::core::get()->remove_all_sinks();
+
+    // Unload the plugin libraries last. A plugin's code can still be
+    // referenced by the io_context after the agent is gone: Asio services it
+    // registered (e.g. its strand service) and handlers still queued. In a
+    // static build each plugin carries its own copy of Asio and agent_lib, so
+    // those vtables and handlers live in the plugin image; unloading it before
+    // the io_context is destroyed crashes in the context's destructor.
+    m_initializers.clear();
   }
 
   void AgentConfiguration::monitorFiles(boost::system::error_code ec)

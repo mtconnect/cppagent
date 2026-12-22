@@ -53,9 +53,9 @@ class MTConnectAgentConan(ConanFile):
         "boost*:without_fiber": True,
         "boost*:without_math": True,
         "boost*:without_contract": True,
-        "boost*:without_serialization": True,
         "boost*:without_wave": True,
         "boost*:without_graph_parallel": True,
+        "boost*:without_cobalt": True,
 
         "libxml2*:shared": False,
         "libxml2*:include_utils": False,
@@ -72,7 +72,7 @@ class MTConnectAgentConan(ConanFile):
         }
 
     exports_sources = "*", "!build", "!test_package/build", "!*~"
-    exports = "conan/mqtt_cpp/*", "conan/mruby/*", "conan/oniguruma/*", "agent_version.txt"
+    exports = "conan/async_mqtt/*", "conan/mruby/*", "conan/oniguruma/*", "agent_version.txt"
 
     def validate(self):
         if is_msvc(self) and self.options.shared and self.settings.compiler.runtime != 'dynamic':
@@ -119,13 +119,13 @@ class MTConnectAgentConan(ConanFile):
             self.tool_requires_version("doxygen", [1, 16, 0])
 
     def requirements(self):
-        self.requires("boost/1.88.0", headers=True, libs=True, transitive_headers=True, transitive_libs=True)
+        self.requires("boost/1.91.0", headers=True, libs=True, transitive_headers=True, transitive_libs=True)
         self.requires("libxml2/2.14.5", headers=True, libs=True, visible=True, transitive_headers=True, transitive_libs=True)
         self.requires("date/3.0.4", headers=True, libs=True, transitive_headers=True, transitive_libs=True)
         self.requires("nlohmann_json/3.12.0", headers=True, libs=False, transitive_headers=True, transitive_libs=False)
         self.requires("openssl/3.6.0", headers=True, libs=True, transitive_headers=True, transitive_libs=True)
         self.requires("rapidjson/cci.20230929", headers=True, libs=False, transitive_headers=True, transitive_libs=False)
-        self.requires("mqtt_cpp/13.2.2", headers=True, libs=False, transitive_headers=True, transitive_libs=False)
+        self.requires("async_mqtt/10.3.1", headers=True, libs=False, transitive_headers=True, transitive_libs=False)
         self.requires("bzip2/1.0.8", headers=True, libs=True, transitive_headers=True, transitive_libs=True)
         self.requires("miniz/3.1.1", headers=True, libs=True, transitive_headers=True, transitive_libs=True)
         
@@ -153,7 +153,7 @@ class MTConnectAgentConan(ConanFile):
             self.options["gtest/*"].shared = True
             self.options["openssl/*"].shared = True
         
-        self.run("conan export conan/mqtt_cpp", cwd=os.path.dirname(__file__))
+        self.run("conan export conan/async_mqtt", cwd=os.path.dirname(__file__))
         if self.options.with_ruby:
             self.run("conan export conan/mruby", cwd=os.path.dirname(__file__))
             self.run("conan export conan/oniguruma", cwd=os.path.dirname(__file__))
@@ -209,10 +209,15 @@ class MTConnectAgentConan(ConanFile):
         self.cpp_info.includedirs = ['include']
         self.cpp_info.libdirs = ['lib']
         self.cpp_info.bindirs = ['bin']
-        output_name = 'agent_lib'
-        if self.options.agent_prefix:
-            output_name = str(self.options.agent_prefix) + output_name
-        self.cpp_info.libs = [output_name]
+        prefix = str(self.options.agent_prefix) if self.options.agent_prefix else ''
+        # Static builds put MQTT/async_mqtt in a separate agent_mqtt archive
+        # (keeps agent_lib under the 4 GB COFF limit in Windows Debug). It
+        # depends on agent_lib, so it must come first for single-pass linkers.
+        # Shared builds compile MQTT into agent_lib and have no agent_mqtt.
+        if self.options.shared:
+            self.cpp_info.libs = [prefix + 'agent_lib']
+        else:
+            self.cpp_info.libs = [prefix + 'agent_mqtt', prefix + 'agent_lib']
 
         self.cpp_info.defines = ['MQTT_USE_TLS=ON',
                                  'MQTT_USE_WS=ON',
@@ -221,7 +226,14 @@ class MTConnectAgentConan(ConanFile):
                                  'MQTT_STD_OPTIONAL',
                                  'MQTT_STD_STRING_VIEW',
                                  'MQTT_USE_LOG',
-                                 'BOOST_FILESYSTEM_VERSION=3']
+                                 'BOOST_FILESYSTEM_VERSION=3',
+                                 # asio is compiled once inside agent_lib
+                                 # (asio_src.cpp); every consumer TU that includes
+                                 # an asio header must agree on separate
+                                 # compilation, or it emits its own asio
+                                 # implementation and ends up with a second
+                                 # io_context service registry -> cross-module crash.
+                                 'BOOST_ASIO_SEPARATE_COMPILATION']
         if self.options.with_ruby:
             self.cpp_info.defines.append("WITH_RUBY=1")
         if self.options.without_ipv6:
@@ -229,6 +241,9 @@ class MTConnectAgentConan(ConanFile):
         if self.options.shared:
             self.cpp_info.defines.append("SHARED_AGENT_LIB=1")
             self.cpp_info.defines.append("BOOST_ALL_DYN_LINK")
+            # Import asio's single implementation from the shared agent_lib
+            # rather than re-emitting it in each consumer.
+            self.cpp_info.defines.append("BOOST_ASIO_DYN_LINK")
         
         if is_msvc(self):
             winver=str(self.options.winver)
