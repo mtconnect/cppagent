@@ -178,7 +178,7 @@ jobs:
           subject-digest: ${{ steps.manifest.outputs.digest }}
 
       - name: Attest image SBOM
-        uses: actions/attest-sbom@36590ecaf038d6630c74f2da259095627d52ac11 # v4
+        uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4
         with:
           subject-name: docker.io/${{ secrets.DOCKERHUB_USERNAME }}/agent
           subject-digest: ${{ steps.manifest.outputs.digest }}
