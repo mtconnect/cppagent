@@ -139,7 +139,7 @@ jobs:
 
     - name: Attest SBOM
       if: ${{ startsWith(github.ref, 'refs/tags/') && matrix.shared == 'False' }}
-      uses: actions/attest-sbom@36590ecaf038d6630c74f2da259095627d52ac11 # v4
+      uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4
       with:
         subject-path: ${{ env.ZIP_DIR }}/agent*.zip
         sbom-path: ${{ env.ZIP_DIR }}/agent-${{ github.ref_name }}-${{ matrix.arch }}.cdx.json
@@ -300,7 +300,7 @@ jobs:
 
     - name: Attest SBOM
       if: ${{ startsWith(github.ref, 'refs/tags/') && matrix.shared == 'False' }}
-      uses: actions/attest-sbom@36590ecaf038d6630c74f2da259095627d52ac11 # v4
+      uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4
       with:
         subject-path: ${{ github.workspace }}/${{ steps.create_debian_package.outputs.file_name }}
         sbom-path: ${{ github.workspace }}/mtconnect-agent-${{ github.ref_name }}-${{ matrix.arch }}.cdx.json
