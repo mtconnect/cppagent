@@ -29,7 +29,13 @@ namespace mtconnect {
     ///
     /// The qname uses the underlying string for storage and keeps a position
     /// to the namespace position
-    class AGENT_LIB_API QName : public std::string
+    ///
+    /// Not AGENT_LIB_API: QName is entirely inline, so there is nothing to
+    /// export, and exporting a class whose base is std::string makes MSVC mark
+    /// the std::string specialization itself dllimport in every consumer of a
+    /// shared agent_lib. Consumers then try to import std::string members the
+    /// DLL never exported (LNK2019 on __imp_ std::string::back).
+    class QName : public std::string
     {
     public:
       QName() = default;

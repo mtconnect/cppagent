@@ -7,6 +7,14 @@ if(NOT DEVELOPMENT)
   project(mtconnect_agent_tests LANGUAGES CXX)
 endif()
 
+# The PCH helpers (agent_target_pch_reuse) are defined by the root project in a
+# DEVELOPMENT build. When test_package is configured standalone as a Conan test
+# package the root CMakeLists is not processed, so pull the helpers in here.
+# (With no in-tree agent_lib target to reuse, the helper is a safe no-op there.)
+if(NOT COMMAND agent_target_pch_reuse)
+  include(${CMAKE_CURRENT_LIST_DIR}/../cmake/precompiled_headers.cmake)
+endif()
+
 set(USE_FOLDERS ON)
 
 if(SHARED_AGENT_LIB AND UNIX AND NOT APPLE)
@@ -183,6 +191,7 @@ if(TARGET agent_mqtt)
 endif()
 
 target_compile_definitions(agent_test_lib PUBLIC ${COMMON_DEFINITIONS})
+agent_target_pch_reuse(agent_test_lib)
 target_clangtidy_setup(agent_test_lib)
 target_clangformat_setup(agent_test_lib)
 set_target_properties(agent_test_lib PROPERTIES FOLDER "test")
@@ -202,6 +211,7 @@ macro(add_agent_test AGENT_TEST_NAME ADD_TEST_HELPER SUB_FOLDER)
     ${COMMON_DEFINITIONS}
     "TEST_BIN_ROOT_DIR=\"$<TARGET_FILE_DIR:${AGENT_TEST_NAME}_test>/../Resources\"")
   target_compile_features(${AGENT_TEST_NAME}_test PUBLIC ${CXX_COMPILE_FEATURES})
+  agent_target_pch_reuse(${AGENT_TEST_NAME}_test)
 
   # Organize into folders
   set_target_properties(${AGENT_TEST_NAME}_test PROPERTIES FOLDER "test/${SUB_FOLDER}")

@@ -42,6 +42,8 @@ if(TARGET agent_mqtt)
   target_link_libraries(agent PUBLIC agent_mqtt)
 endif()
 
+agent_target_pch_reuse(agent)
+
 target_clangtidy_setup(agent)
 
 

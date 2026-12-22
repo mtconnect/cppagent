@@ -884,7 +884,10 @@ namespace mtconnect {
     using UrlQueryPair = std::pair<std::string, std::string>;
 
     /// @brief A map of URL query parameters that can format as a string
-    struct AGENT_LIB_API UrlQuery : public std::map<std::string, std::string>
+    ///
+    /// Not AGENT_LIB_API: entirely inline, and exporting it would make MSVC
+    /// mark its std::map base dllimport in shared-build consumers (see QName).
+    struct UrlQuery : public std::map<std::string, std::string>
     {
       using std::map<std::string, std::string>::map;
 

@@ -393,6 +393,12 @@ source_group("Source Files")
 source_group(TREE "${SOURCE_DIR}" PREFIX "Header Files" FILES ${AGENT_LIB_HEADERS})
 source_group(TREE "${SOURCE_DIR}" PREFIX "Source Files" FILES ${AGENT_LIB_SOURCES})
 
+if(NOT SHARED_AGENT_LIB)
+set(MQTT_LIB_SOURCES ${MQTT_SOURCES})
+list(FILTER MQTT_LIB_SOURCES INCLUDE REGEX "\\.(c|cpp)$")
+source_group(TREE "${SOURCE_DIR}" PREFIX "Source Files" FILES ${MQTT_LIB_SOURCES})
+endif(NOT SHARED_AGENT_LIB)
+
 if(MSVC)
   if(CMAKE_GENERATOR_TOOLSET)
     if(${CMAKE_GENERATOR_TOOLSET} MATCHES "v14[01]_xp")
@@ -523,6 +529,10 @@ endif()
   
 # set_property(SOURCE ${AGENT_SOURCES} PROPERTY COMPILE_FLAGS_DEBUG "${COVERAGE_FLAGS}")
 target_compile_features(agent_lib PUBLIC ${CXX_COMPILE_FEATURES})
+
+# Precompiled header for the stable heavy hubs (config.hpp, Boost, entity core).
+agent_target_pch(agent_lib)
+
 target_clangformat_setup(agent_lib)
 target_clangtidy_setup(agent_lib)
 
