@@ -70,10 +70,10 @@ RUN  apk --update add \
     && . /python/conan/bin/activate \
     && PIP_ROOT_USER_ACTION='ignore' pip install conan
 
-# libquadmath is only packaged on x86. Boost.Charconv (required transitively by
-# Boost.Locale, which Boost.Log pulls in) links -lquadmath on amd64; aarch64
-# neither ships the package nor needs it. Install it only on amd64.
-RUN if [ "$TARGETARCH" = "amd64" ]; then apk add --no-cache libquadmath; fi
+# The Conan boost recipe adds -lquadmath for Boost.Charconv on x86 with gcc. The
+# linker needs libquadmath.so, which Alpine ships in gfortran; the libquadmath
+# package only has the runtime libquadmath.so.0. Not needed on arm64.
+RUN if [ "$TARGETARCH" = "amd64" ]; then apk add --no-cache gfortran; fi
 
 # make an agent directory and cd into it
 WORKDIR /root/agent
@@ -132,8 +132,8 @@ ARG GID=1000
 # buildx target platform; libquadmath is only available/needed on amd64.
 ARG TARGETARCH
 
-# The amd64 agent binary links libquadmath.so.0 at runtime (via Boost.Charconv,
-# pulled in by Boost.Locale). aarch64 neither ships nor needs it.
+# The amd64 agent is linked with -lquadmath (see the build stage), so it may need
+# libquadmath.so.0 at runtime. Alpine does not package it for arm64.
 RUN if [ "$TARGETARCH" = "amd64" ]; then apk add --no-cache libquadmath; fi
 
 # install dependencies
