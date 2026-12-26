@@ -1169,6 +1169,10 @@ namespace mtconnect::configuration {
                   {"module", string()},
                   {"initialization", string()}});
     }
+
+    // Destroy the previous VM before creating its replacement when the configuration is reloaded.
+    // The RubyVM destructor clears the shared VM pointer, which would otherwise be the new VM's.
+    m_ruby.reset();
     m_ruby = make_unique<ruby::Embedded>(this, rubyOptions);
   }
 #endif
