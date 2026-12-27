@@ -147,7 +147,7 @@ namespace mtconnect {
         {
           NAMED_SCOPE("WebsocketSession::sent");
           super::sent(ec, len, id);
-          m_responsesSent[id]++;
+          m_pendingSends--;
         }
 
         void asyncSend(WebsocketRequestManager::WebsocketRequest* request)
@@ -155,6 +155,7 @@ namespace mtconnect {
           auto buffer = beast::buffers_to_string(request->m_streamBuffer->data());
 
           m_responses[request->m_requestId].emplace(buffer);
+          m_pendingSends++;
 
           beast::error_code ec;
           boost::asio::post(m_executor, boost::bind(&TestWebsocketSession::sent, shared_ptr(), ec,
@@ -191,7 +192,8 @@ namespace mtconnect {
         }
 
         std::map<std::string, std::queue<std::string>> m_responses;
-        std::map<std::string, uint32_t> m_responsesSent;
+        /// Responses handed to `asyncSend` that have not completed yet
+        int m_pendingSends {0};
         std::map<std::string, std::string> m_lastResponses;
 
       protected:
@@ -511,39 +513,43 @@ public:
     return 0;
   }
 
-  template <typename Rep, typename Period>
-  bool waitFor(const std::chrono::duration<Rep, Period>& time, std::function<bool()> pred)
+  /// @brief Run the io context one handler at a time until `pred` is true.
+  ///
+  /// `pred` is checked after every handler, so a wait never runs past the event it is waiting for
+  /// and the timeout can be long without slowing the test down.
+  /// @return `false` if `pred` was still false after `timeout`
+  bool waitFor(std::function<bool()> pred,
+               std::chrono::steady_clock::duration timeout = std::chrono::seconds(10))
   {
-    std::decay_t<decltype(time)> run = time / 2;
-    if (run > std::chrono::milliseconds(500))
-      run = std::chrono::milliseconds(500);
-
+    auto deadline = std::chrono::steady_clock::now() + timeout;
     boost::asio::steady_timer timer(m_ioContext);
-    timer.expires_after(time);
-    bool timeout = false;
-    timer.async_wait([&timeout](boost::system::error_code ec) {
-      if (!ec)
-      {
-        timeout = true;
-      }
-    });
+    timer.expires_at(deadline);
+    timer.async_wait([](boost::system::error_code) {});
 
-    while (!timeout && !pred())
-    {
-      m_ioContext.run_for(run);
-    }
-    timer.cancel();
+    while (!pred() && std::chrono::steady_clock::now() < deadline)
+      m_ioContext.run_one_for(deadline - std::chrono::steady_clock::now());
 
     return pred();
   }
 
-  template <typename Rep, typename Period>
-  bool waitForResponseSent(const std::chrono::duration<Rep, Period>& time, const std::string& id)
+  /// @brief Wait for the next websocket response for `id`, and for all sends to finish
+  bool waitForResponse(const std::string& id)
   {
-    uint32_t initial = m_websocketSession->m_responsesSent[id];
-    return waitFor(time, [this, initial, id]() -> bool {
-      return m_websocketSession->m_responsesSent[id] > initial;
+    return waitFor([this, &id]() {
+      return m_websocketSession->hasResponse(id) && m_websocketSession->m_pendingSends == 0;
     });
+  }
+
+  /// @brief Wait for all websocket sends to finish
+  bool waitForSends()
+  {
+    return waitFor([this]() { return m_websocketSession->m_pendingSends == 0; });
+  }
+
+  /// @brief Run for a fixed time, to check that something does not happen
+  void runFor(std::chrono::steady_clock::duration time)
+  {
+    waitFor([]() { return false; }, time);
   }
 
   void printResponse()
@@ -677,6 +683,7 @@ struct XmlDocFreer
 #define PARSE_NEXT_XML_RESPONSE(_id)                               \
   xmlDocPtr doc = nullptr;                                         \
   m_agentTestHelper->parseResponse(__FILE__, __LINE__, &doc, _id); \
+  ASSERT_TRUE(doc);                                                \
   XmlDocFreer cleanup(doc)
 
 #define PARSE_NEXT_JSON_RESPONSE(_id) \

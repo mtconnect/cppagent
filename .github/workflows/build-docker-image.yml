@@ -37,6 +37,7 @@ jobs:
     # Do not build if it is an RC build
     if: ${{ ! contains(github.ref_name, 'RC') }}
     runs-on: ubuntu-latest
+    permissions: {}          # only derives version strings, needs no token access
     outputs:
       version: ${{ steps.v.outputs.version }}
       major: ${{ steps.v.outputs.major }}

@@ -145,7 +145,7 @@ TEST_F(WebsocketsRestSinkTest, should_handle_current_at)
     ASSERT_XML_PATH_EQUAL(doc, "//m:ControllerMode", "MANUAL");
     ASSERT_XML_PATH_EQUAL(doc, "//m:Execution", "UNAVAILABLE");
 
-    m_agentTestHelper->waitForResponseSent(10ms, id);
+    ASSERT_TRUE(m_agentTestHelper->waitForSends());
   }
 
   {
@@ -297,7 +297,7 @@ TEST_F(WebsocketsRestSinkTest, should_handle_sample_streaming)
         at));
     ASSERT_EQ("1", id);
 
-    m_agentTestHelper->waitForResponseSent(15ms, id);
+    ASSERT_TRUE(m_agentTestHelper->waitForResponse(id));
 
     PARSE_NEXT_XML_RESPONSE(id);
 
@@ -311,7 +311,7 @@ TEST_F(WebsocketsRestSinkTest, should_handle_sample_streaming)
   m_agentTestHelper->m_adapter->processData("2026-01-01T12:00:00Z|exec|ACTIVE");
   m_agentTestHelper->m_adapter->processData("2026-01-01T12:00:00Z|exec|READY");
 
-  m_agentTestHelper->waitForResponseSent(15ms, "1");
+  ASSERT_TRUE(m_agentTestHelper->waitForResponse("1"));
 
   {
     PARSE_NEXT_XML_RESPONSE("1");
@@ -349,7 +349,7 @@ TEST_F(WebsocketsRestSinkTest, should_handle_multiple_streaming_reqeuests)
     ASSERT_EQ("2", id);
   }
 
-  m_agentTestHelper->waitForResponseSent(15ms, "1");
+  ASSERT_TRUE(m_agentTestHelper->waitForResponse("1"));
 
   {
     PARSE_NEXT_XML_RESPONSE("1");
@@ -361,15 +361,7 @@ TEST_F(WebsocketsRestSinkTest, should_handle_multiple_streaming_reqeuests)
     ASSERT_XML_PATH_EQUAL(doc, "//m:Execution[3]", "READY");
   }
 
-  {
-    PARSE_NEXT_XML_RESPONSE("2");
-
-    ASSERT_XML_PATH_EQUAL(doc, "//m:Header@requestId", "2");
-    ASSERT_XML_PATH_EQUAL(doc, "//m:ControllerMode", "AUTOMATIC");
-    ASSERT_XML_PATH_EQUAL(doc, "//m:Execution", "READY");
-  }
-
-  m_agentTestHelper->waitForResponseSent(100ms, "2");
+  ASSERT_TRUE(m_agentTestHelper->waitForResponse("2"));
 
   {
     PARSE_NEXT_XML_RESPONSE("2");
@@ -379,7 +371,17 @@ TEST_F(WebsocketsRestSinkTest, should_handle_multiple_streaming_reqeuests)
     ASSERT_XML_PATH_EQUAL(doc, "//m:Execution", "READY");
   }
 
-  m_agentTestHelper->waitForResponseSent(105ms, "2");
+  ASSERT_TRUE(m_agentTestHelper->waitForResponse("2"));
+
+  {
+    PARSE_NEXT_XML_RESPONSE("2");
+
+    ASSERT_XML_PATH_EQUAL(doc, "//m:Header@requestId", "2");
+    ASSERT_XML_PATH_EQUAL(doc, "//m:ControllerMode", "AUTOMATIC");
+    ASSERT_XML_PATH_EQUAL(doc, "//m:Execution", "READY");
+  }
+
+  ASSERT_TRUE(m_agentTestHelper->waitForResponse("2"));
 
   {
     PARSE_NEXT_XML_RESPONSE("2");
@@ -393,7 +395,7 @@ TEST_F(WebsocketsRestSinkTest, should_handle_multiple_streaming_reqeuests)
   m_agentTestHelper->m_adapter->processData("2026-01-01T12:00:00Z|exec|READY");
   m_agentTestHelper->m_adapter->processData("2026-01-01T12:00:00Z|exec|ACTIVE");
 
-  m_agentTestHelper->waitForResponseSent(15ms, "1");
+  ASSERT_TRUE(m_agentTestHelper->waitForResponse("1"));
 
   {
     PARSE_NEXT_XML_RESPONSE("1");
@@ -404,7 +406,7 @@ TEST_F(WebsocketsRestSinkTest, should_handle_multiple_streaming_reqeuests)
     ASSERT_XML_PATH_EQUAL(doc, "//m:Execution[3]", "ACTIVE");
   }
 
-  m_agentTestHelper->waitForResponseSent(100ms, "2");
+  ASSERT_TRUE(m_agentTestHelper->waitForResponse("2"));
 
   {
     PARSE_NEXT_XML_RESPONSE("2");
@@ -435,7 +437,7 @@ TEST_F(WebsocketsRestSinkTest, should_handle_cancel_streaming_request)
         at));
     ASSERT_EQ("1", id);
 
-    m_agentTestHelper->waitForResponseSent(15ms, id);
+    ASSERT_TRUE(m_agentTestHelper->waitForResponse(id));
 
     PARSE_NEXT_XML_RESPONSE(id);
 
@@ -457,7 +459,7 @@ TEST_F(WebsocketsRestSinkTest, should_handle_cancel_streaming_request)
   m_agentTestHelper->m_adapter->processData("2026-01-01T12:00:00Z|exec|ACTIVE");
   m_agentTestHelper->m_adapter->processData("2026-01-01T12:00:00Z|exec|READY");
 
-  m_agentTestHelper->waitForResponseSent(15ms, "1");
+  m_agentTestHelper->runFor(100ms);
 
   ASSERT_EQ(0, m_agentTestHelper->getResponseCount("1"));
 }
@@ -489,7 +491,7 @@ TEST_F(WebsocketsRestSinkTest, should_handle_cancel_one_request_with_multiple_st
     ASSERT_EQ("2", id);
   }
 
-  m_agentTestHelper->waitForResponseSent(15ms, "1");
+  ASSERT_TRUE(m_agentTestHelper->waitForResponse("1"));
 
   {
     PARSE_NEXT_XML_RESPONSE("1");
@@ -501,15 +503,7 @@ TEST_F(WebsocketsRestSinkTest, should_handle_cancel_one_request_with_multiple_st
     ASSERT_XML_PATH_EQUAL(doc, "//m:Execution[3]", "READY");
   }
 
-  {
-    PARSE_NEXT_XML_RESPONSE("2");
-
-    ASSERT_XML_PATH_EQUAL(doc, "//m:Header@requestId", "2");
-    ASSERT_XML_PATH_EQUAL(doc, "//m:ControllerMode", "AUTOMATIC");
-    ASSERT_XML_PATH_EQUAL(doc, "//m:Execution", "READY");
-  }
-
-  m_agentTestHelper->waitForResponseSent(100ms, "2");
+  ASSERT_TRUE(m_agentTestHelper->waitForResponse("2"));
 
   {
     PARSE_NEXT_XML_RESPONSE("2");
@@ -519,7 +513,17 @@ TEST_F(WebsocketsRestSinkTest, should_handle_cancel_one_request_with_multiple_st
     ASSERT_XML_PATH_EQUAL(doc, "//m:Execution", "READY");
   }
 
-  m_agentTestHelper->waitForResponseSent(105ms, "2");
+  ASSERT_TRUE(m_agentTestHelper->waitForResponse("2"));
+
+  {
+    PARSE_NEXT_XML_RESPONSE("2");
+
+    ASSERT_XML_PATH_EQUAL(doc, "//m:Header@requestId", "2");
+    ASSERT_XML_PATH_EQUAL(doc, "//m:ControllerMode", "AUTOMATIC");
+    ASSERT_XML_PATH_EQUAL(doc, "//m:Execution", "READY");
+  }
+
+  ASSERT_TRUE(m_agentTestHelper->waitForResponse("2"));
 
   {
     PARSE_NEXT_XML_RESPONSE("2");
@@ -541,7 +545,7 @@ TEST_F(WebsocketsRestSinkTest, should_handle_cancel_one_request_with_multiple_st
     ASSERT_EQ("{ \"success\": \"true\"}", *resp);
   }
 
-  m_agentTestHelper->waitForResponseSent(100ms, "2");
+  ASSERT_TRUE(m_agentTestHelper->waitForResponse("2"));
 
   {
     PARSE_NEXT_XML_RESPONSE("2");
@@ -561,7 +565,7 @@ TEST_F(WebsocketsRestSinkTest, should_handle_cancel_one_request_with_multiple_st
     ASSERT_EQ("{ \"success\": \"true\"}", *resp);
   }
 
-  m_agentTestHelper->waitForResponseSent(105ms, "2");
+  m_agentTestHelper->runFor(250ms);
   ASSERT_EQ(0, m_agentTestHelper->getResponseCount("1"));
   ASSERT_EQ(0, m_agentTestHelper->getResponseCount("2"));
 }
