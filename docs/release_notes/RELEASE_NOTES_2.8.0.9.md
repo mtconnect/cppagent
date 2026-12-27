@@ -40,6 +40,16 @@ checksums, and signed build provenance.
 - **Fixed plugin unload order at shutdown** (#642) — Plugin libraries are now unloaded last.
   Unloading them earlier could crash statically linked agents that load plugins.
 
+## 📖 Documentation
+
+- **Corrected the HTTPS example in the README** — The old example used setting names the agent
+  does not recognize (`PrivateKeyFile`, `CertificateFile`, `VerifyClientCertificate`). The
+  correct names are `TlsCertificateChain`, `TlsPrivateKey`, and `TlsVerifyClientCertificate`.
+  **If you followed the old example, check that HTTPS is on.** It also requires `TlsDHKey`. If
+  any required setting is missing, the agent starts without HTTPS and does not log an error.
+- **Corrected the MQTT example in the README** — There are now separate examples for reading
+  from a broker (`Protocol = mqtt`) and publishing to one (`MqttService`).
+
 ## 🔒 Security & Supply Chain
 
 - **SBOMs, checksums, and provenance** (#634) — Release artifacts include a CycloneDX SBOM
