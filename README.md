@@ -144,9 +144,9 @@ C> agent.exe run agent.cfg
 
 ## Building From Source
 
-Building from source requires cloning the repo and then using Docker commands.
+See [BUILD.md](BUILD.md) for how to build the agent on Windows, macOS, and Linux, or with Docker.
 
-To see the full process, check out the [Wiki Page for Building From Source](https://github.com/mtconnect/cppagent/wiki/Building-From-Source).
+More background is available on the [Wiki Page for Building From Source](https://github.com/mtconnect/cppagent/wiki/Building-From-Source).
 
 ---
 

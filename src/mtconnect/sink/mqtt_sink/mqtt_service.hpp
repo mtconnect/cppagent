@@ -20,6 +20,9 @@
 #include "boost/asio/io_context.hpp"
 #include <boost/dll/alias.hpp>
 
+#include <list>
+#include <mutex>
+
 #include "mtconnect/buffer/checkpoint.hpp"
 #include "mtconnect/config.hpp"
 #include "mtconnect/configuration/agent_config.hpp"
@@ -105,6 +108,9 @@ namespace mtconnect {
         bool isConnected() { return m_client && m_client->isConnected(); }
 
       protected:
+        /// @brief Cancel the sample streams so they do not wait for further observations
+        void cancelSamplers();
+
         const FilterSet& filterForDevice(const DevicePtr& device)
         {
           auto filter = m_filters.find(*(device->getUuid()));
@@ -189,7 +195,9 @@ namespace mtconnect {
         int m_sampleCount;  //! Timer for current requests
 
         std::map<std::string, FilterSet> m_filters;
-        std::map<std::string, std::shared_ptr<AsyncSample>> m_samplers;
+
+        std::mutex m_samplerMutex;  //! Protects the samplers
+        std::list<std::shared_ptr<AsyncSample>> m_samplers;
       };
     }  // namespace mqtt_sink
   }  // namespace sink

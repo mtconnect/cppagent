@@ -65,10 +65,12 @@ namespace mtconnect::observation {
     /// @brief wait for a signal to occur asynchronously. If it is already signaled, call the
     /// callback immediately.
     /// @param duration the duration to wait
-    /// @return `true` if successful
+    /// @return `true` if successful, `false` if the observer has been cleared
     bool waitForSignal(std::chrono::milliseconds duration)
     {
       std::unique_lock<std::recursive_mutex> lock(m_mutex);
+      if (m_cleared)
+        return false;
 
       m_noCancelOnSignal = false;
       if (m_sequence != UINT64_MAX)
@@ -90,10 +92,12 @@ namespace mtconnect::observation {
 
     /// @brief wait a period of time where signals will not cancel the timer
     /// @param duration the duration to wait
-    /// @return `true` if successful
+    /// @return `true` if successful, `false` if the observer has been cleared
     bool waitFor(std::chrono::milliseconds duration)
     {
       std::lock_guard<std::recursive_mutex> lock(m_mutex);
+      if (m_cleared)
+        return false;
       m_noCancelOnSignal = true;
       m_timer.expires_after(duration);
       using std::placeholders::_1;
@@ -150,7 +154,9 @@ namespace mtconnect::observation {
     auto try_lock() { return m_mutex.try_lock(); }
     ///@}
 
-    /// @brief clear the observer information. Defined after ChangeSignaler.
+    /// @brief clear the observer information and end any wait. The observer cannot wait again.
+    ///
+    /// Defined after ChangeSignaler.
     void clear();
 
   private:
@@ -161,6 +167,7 @@ namespace mtconnect::observation {
     std::vector<ChangeSignaler*> m_signalers;
     std::atomic<uint64_t> m_sequence {UINT64_MAX};
     bool m_noCancelOnSignal {false};
+    bool m_cleared {false};
 
   protected:
     friend class ChangeSignaler;
@@ -238,10 +245,11 @@ namespace mtconnect::observation {
 
   inline void ChangeObserver::clear()
   {
-    m_timer.cancel();
     decltype(m_signalers) signalers;
     {
       std::unique_lock<std::recursive_mutex> lock(m_mutex);
+      m_cleared = true;
+      m_timer.cancel();
       signalers = m_signalers;
     }
     for (const auto signaler : signalers)

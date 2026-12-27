@@ -13,8 +13,7 @@ unix
 .gitignore
 .travis.yml
 appveyor.yml
-build*.bat
-BUILD.TXT
+BUILD.md
 ChangeLog
 # CMakeLists.txt # need this
 # conanfile.py # need this
