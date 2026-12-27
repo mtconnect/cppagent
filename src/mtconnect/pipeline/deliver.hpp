@@ -102,16 +102,22 @@ namespace mtconnect::pipeline {
     void stop() override
     {
       if (m_metrics)
+      {
         m_metrics->stop();
+        m_metrics.reset();
+      }
 
       Transform::stop();
     }
 
     /// @brief start the metrics
+    ///
+    /// This is called once for every branch of the pipeline that leads to this transform. The
+    /// metrics are only started the first time, otherwise the previous timer would never stop.
     /// @param st the context to post observations
     void start(boost::asio::io_context::strand& st) override
     {
-      if (m_dataItem)
+      if (m_dataItem && !m_metrics)
       {
         m_metrics = std::make_shared<ComputeMetrics>(st, m_contract, m_dataItem, m_count);
         m_metrics->start();

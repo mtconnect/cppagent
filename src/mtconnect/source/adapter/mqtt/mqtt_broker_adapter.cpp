@@ -25,7 +25,11 @@
 #include <boost/uuid/uuid_generators.hpp>
 #include <boost/uuid/uuid_io.hpp>
 
+#include <atomic>
 #include <fstream>
+#include <functional>
+#include <list>
+#include <memory>
 #include <optional>
 
 #include <async_mqtt/all.hpp>
@@ -129,7 +133,10 @@ namespace mtconnect {
     {
     public:
       MqttBroker(asio::io_context& io, const ConfigOptions& options)
-        : m_ioContext(io), m_options(options), m_broker(io.get_executor())
+        : m_ioContext(io),
+          m_strand(asio::make_strand(io)),
+          m_options(options),
+          m_broker(m_strand)
       {
         // The ingest user only exists inside this process and can only subscribe to the
         // configured Topics.
@@ -138,8 +145,6 @@ namespace mtconnect {
         m_ingestPassword = boost::uuids::to_string(gen()) + boost::uuids::to_string(gen());
         m_broker.set_security(makeSecurity());
       }
-
-      ~MqttBroker() { close(); }
 
       /// @brief Start the external and internal listeners
       /// @return the port the external listener is bound to
@@ -152,44 +157,53 @@ namespace mtconnect {
           m_tlsContext.emplace(makeTlsContext());
 
         asio::ip::tcp::endpoint endpoint(address, port);
-        m_externalAcceptor.emplace(m_ioContext, endpoint);
+        m_externalAcceptor.emplace(m_strand, endpoint);
         m_port = m_externalAcceptor->local_endpoint().port();
-
-        if (tls && ws)
-          acceptWss(*m_externalAcceptor);
-        else if (tls)
-          acceptMqtts(*m_externalAcceptor);
-        else if (ws)
-          acceptWs(*m_externalAcceptor);
-        else
-          acceptMqtt(*m_externalAcceptor);
 
         // The internal loopback listener is always plain TCP for the ingest subscriber.
         asio::ip::tcp::endpoint internal(asio::ip::address_v4::loopback(), 0);
-        m_internalAcceptor.emplace(m_ioContext, internal);
+        m_internalAcceptor.emplace(m_strand, internal);
         m_internalPort = m_internalAcceptor->local_endpoint().port();
-        acceptMqtt(*m_internalAcceptor);
 
         m_running = true;
+        asio::post(m_strand, [self = shared_from_this(), tls, ws]() {
+          if (!self->m_running)
+            return;
+
+          if (tls && ws)
+            self->acceptWss(*self->m_externalAcceptor);
+          else if (tls)
+            self->acceptMqtts(*self->m_externalAcceptor);
+          else if (ws)
+            self->acceptWs(*self->m_externalAcceptor);
+          else
+            self->acceptMqtt(*self->m_externalAcceptor);
+          self->acceptMqtt(*self->m_internalAcceptor);
+        });
+
         LOG(info) << "MQTT Broker: listening on " << address << ':' << m_port
                   << (tls ? " (TLS)" : "") << (ws ? " (WebSocket)" : "");
 
         return m_port;
       }
 
-      /// @brief Close the listeners
+      /// @brief Close the listeners and disconnect all the devices
+      ///
+      /// The broker is kept alive until the connections have finished with it.
       void stop()
       {
-        if (!close())
+        if (!m_running.exchange(false))
           return;
 
-        // The broker's connection handlers keep sessions alive on the io_context; give the
-        // aborted operations from the closed acceptors a moment to complete.
-        if (!m_ioContext.stopped())
-        {
-          auto timer = make_shared<asio::steady_timer>(m_ioContext, 2s);
-          timer->async_wait([self = shared_from_this(), timer](boost::system::error_code) {});
-        }
+        asio::post(m_strand, [self = shared_from_this()]() {
+          boost::system::error_code ec;
+          self->m_externalAcceptor->close(ec);
+          self->m_internalAcceptor->close(ec);
+
+          for (auto& connection : self->m_connections)
+            connection.m_close();
+          self->waitForConnections(50);
+        });
       }
 
       auto getPort() const { return m_port; }
@@ -198,37 +212,69 @@ namespace mtconnect {
       const auto& getIngestPassword() const { return m_ingestPassword; }
 
     protected:
-      bool close()
+      /// @brief A connection that can be closed for as long as its endpoint exists
+      struct Connection
       {
-        if (!m_running)
-          return false;
-        m_running = false;
+        std::weak_ptr<void> m_endpoint;
+        std::function<void()> m_close;
+      };
 
-        boost::system::error_code ec;
-        if (m_externalAcceptor)
-          m_externalAcceptor->close(ec);
-        if (m_internalAcceptor)
-          m_internalAcceptor->close(ec);
+      /// @brief Remember a connection so it can be closed when the broker stops. Must be called on
+      ///        the strand.
+      template <typename Endpoint>
+      void addConnection(const std::shared_ptr<Endpoint>& epsp)
+      {
+        m_connections.remove_if([](const auto& c) { return c.m_endpoint.expired(); });
+        m_connections.push_back({epsp, [wp = std::weak_ptr<Endpoint>(epsp)]() {
+                                   auto ep = wp.lock();
+                                   if (!ep)
+                                     return;
+                                   // The socket may only be used from the endpoint's strand
+                                   asio::dispatch(ep->get_executor(), [ep]() {
+                                     boost::system::error_code ec;
+                                     ep->lowest_layer().close(ec);
+                                   });
+                                 }});
+      }
 
-        return true;
+      /// @brief Hold on to the broker until the connections are gone, their handlers refer to it.
+      /// @param tries the number of times to check, limits the wait to 100ms each
+      void waitForConnections(int tries)
+      {
+        m_connections.remove_if([](const auto& c) { return c.m_endpoint.expired(); });
+        if (m_connections.empty())
+          return;
+        if (tries == 0)
+        {
+          LOG(warning) << "MQTT Broker: " << m_connections.size() << " connections did not close";
+          return;
+        }
+
+        auto timer = make_shared<asio::steady_timer>(m_strand, 100ms);
+        timer->async_wait([self = shared_from_this(), timer, tries](boost::system::error_code ec) {
+          if (!ec)
+            self->waitForConnections(tries - 1);
+        });
       }
 
       /// @brief Accept a plain TCP (mqtt) connection and hand it to the broker
       void acceptMqtt(asio::ip::tcp::acceptor& acceptor)
       {
         auto epsp = std::make_shared<am::basic_endpoint<am::role::server, 2, am::protocol::mqtt>>(
-            am::protocol_version::undetermined, asio::make_strand(m_ioContext.get_executor()));
+            am::protocol_version::undetermined, m_strand);
         auto& lowest = epsp->lowest_layer();
         acceptor.async_accept(
             lowest,
             [self = shared_from_this(), &acceptor, epsp](boost::system::error_code ec) mutable {
+              if (!self->m_running)
+                return;
               if (!ec)
               {
+                self->addConnection(epsp);
                 epsp->underlying_accepted();
                 self->m_broker.handle_accept(epv_type {am::force_move(epsp)});
               }
-              if (acceptor.is_open())
-                self->acceptMqtt(acceptor);
+              self->acceptMqtt(acceptor);
             });
       }
 
@@ -236,14 +282,17 @@ namespace mtconnect {
       void acceptMqtts(asio::ip::tcp::acceptor& acceptor)
       {
         auto epsp = std::make_shared<am::basic_endpoint<am::role::server, 2, am::protocol::mqtts>>(
-            am::protocol_version::undetermined, asio::make_strand(m_ioContext.get_executor()),
+            am::protocol_version::undetermined, m_strand,
             *m_tlsContext);
         auto& lowest = epsp->lowest_layer();
         acceptor.async_accept(
             lowest,
             [self = shared_from_this(), &acceptor, epsp](boost::system::error_code ec) mutable {
+              if (!self->m_running)
+                return;
               if (!ec)
               {
+                self->addConnection(epsp);
                 epsp->next_layer().async_handshake(
                     asio::ssl::stream_base::server,
                     [self, epsp](boost::system::error_code hec) mutable {
@@ -256,8 +305,7 @@ namespace mtconnect {
                         LOG(debug) << "MQTT Broker: TLS handshake failed: " << hec.message();
                     });
               }
-              if (acceptor.is_open())
-                self->acceptMqtts(acceptor);
+              self->acceptMqtts(acceptor);
             });
       }
 
@@ -265,15 +313,19 @@ namespace mtconnect {
       void acceptWs(asio::ip::tcp::acceptor& acceptor)
       {
         auto epsp = std::make_shared<am::basic_endpoint<am::role::server, 2, am::protocol::ws>>(
-            am::protocol_version::undetermined, asio::make_strand(m_ioContext.get_executor()));
+            am::protocol_version::undetermined, m_strand);
         auto& lowest = epsp->lowest_layer();
         acceptor.async_accept(
             lowest,
             [self = shared_from_this(), &acceptor, epsp](boost::system::error_code ec) mutable {
+              if (!self->m_running)
+                return;
               if (!ec)
+              {
+                self->addConnection(epsp);
                 self->upgradeWs(epsp);
-              if (acceptor.is_open())
-                self->acceptWs(acceptor);
+              }
+              self->acceptWs(acceptor);
             });
       }
 
@@ -282,14 +334,17 @@ namespace mtconnect {
       void acceptWss(asio::ip::tcp::acceptor& acceptor)
       {
         auto epsp = std::make_shared<am::basic_endpoint<am::role::server, 2, am::protocol::wss>>(
-            am::protocol_version::undetermined, asio::make_strand(m_ioContext.get_executor()),
+            am::protocol_version::undetermined, m_strand,
             *m_tlsContext);
         auto& lowest = epsp->lowest_layer();
         acceptor.async_accept(
             lowest,
             [self = shared_from_this(), &acceptor, epsp](boost::system::error_code ec) mutable {
+              if (!self->m_running)
+                return;
               if (!ec)
               {
+                self->addConnection(epsp);
                 epsp->next_layer().next_layer().async_handshake(
                     asio::ssl::stream_base::server,
                     [self, epsp](boost::system::error_code hec) mutable {
@@ -299,8 +354,7 @@ namespace mtconnect {
                         LOG(debug) << "MQTT Broker: TLS handshake failed: " << hec.message();
                     });
               }
-              if (acceptor.is_open())
-                self->acceptWss(acceptor);
+              self->acceptWss(acceptor);
             });
       }
 
@@ -499,16 +553,22 @@ namespace mtconnect {
 
     protected:
       asio::io_context& m_ioContext;
+
+      // The acceptors, the broker, and all of its connections run on this strand. The async_mqtt
+      // broker is not safe with a strand for each connection: it uses retained messages and adds
+      // sessions without holding its locks.
+      asio::strand<asio::io_context::executor_type> m_strand;
       ConfigOptions m_options;
 
       // Declared before m_broker so the broker (and the endpoints it owns, which hold a reference
       // to this context) is destroyed before the context.
       std::optional<asio::ssl::context> m_tlsContext;
       am::broker<epv_type> m_broker;
-      bool m_running {false};
+      std::atomic<bool> m_running {false};
 
       std::optional<asio::ip::tcp::acceptor> m_externalAcceptor;
       std::optional<asio::ip::tcp::acceptor> m_internalAcceptor;
+      std::list<Connection> m_connections;
 
       uint16_t m_port {0};
       uint16_t m_internalPort {0};
@@ -661,6 +721,9 @@ namespace mtconnect {
 
       m_pipeline.start();
 
+      if (!m_broker)
+        m_broker = make_shared<MqttBroker>(m_ioContext, m_options);
+
       auto address = resolveBindAddress(m_host);
       if (!address)
         return false;
@@ -710,7 +773,11 @@ namespace mtconnect {
       if (m_client)
         m_client->stop();
       if (m_broker)
+      {
         m_broker->stop();
+        // Sessions and retained messages can have expiry timers that only end with the broker
+        m_broker.reset();
+      }
       m_pipeline.clear();
     }
 
