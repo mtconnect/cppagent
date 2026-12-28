@@ -18,8 +18,15 @@
 #include <gtest/gtest.h>
 // Keep this comment to keep gtest.h above. (clang-format off/on is not working here!)
 
+#include <array>
+#include <atomic>
+#include <functional>
 #include <list>
+#include <map>
+#include <memory>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include <nlohmann/json.hpp>
 
@@ -62,6 +69,85 @@ int main(int argc, char* argv[])
   ::testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
 }
+
+// A TCP transport that reports a write as complete some time after the data has been sent, so the
+// broker's reply is handled first. Windows can report completions in this order.
+struct LateWriteSocket : boost::asio::basic_stream_socket<boost::asio::ip::tcp>
+{
+  using base = boost::asio::basic_stream_socket<boost::asio::ip::tcp>;
+  using base::base;
+};
+
+namespace async_mqtt {
+  template <>
+  struct layer_customize<LateWriteSocket>
+  {
+    template <typename Buffers, typename Token>
+    static auto async_write(LateWriteSocket& socket, const Buffers& buffers, Token&& token)
+    {
+      auto timer = std::make_shared<boost::asio::steady_timer>(socket.get_executor());
+      return boost::asio::async_compose<Token, void(boost::system::error_code, std::size_t)>(
+          [&socket, buffers, timer, size = std::size_t(0), started = false, sent = false](
+              auto& self, boost::system::error_code ec = {}, std::size_t length = 0) mutable {
+            if (!started)
+            {
+              started = true;
+              boost::asio::async_write(static_cast<LateWriteSocket::base&>(socket), buffers,
+                                       std::move(self));
+            }
+            else if (!sent && !ec)
+            {
+              sent = true;
+              size = length;
+              auto& delay = *timer;
+              delay.expires_after(20ms);
+              delay.async_wait(std::move(self));
+            }
+            else
+            {
+              self.complete(ec, size);
+            }
+          },
+          token, socket);
+    }
+  };
+}  // namespace async_mqtt
+
+class LateWriteClient : public MqttClientImpl<LateWriteClient>
+{
+public:
+  using base = MqttClientImpl<LateWriteClient>;
+  using base::base;
+  using client_t = am::endpoint<am::role::client, LateWriteSocket>;
+
+  ~LateWriteClient() { stop(); }
+
+  client_t& makeClient(const boost::asio::any_io_executor& executor)
+  {
+    m_client = std::make_unique<client_t>(am::protocol_version::v3_1_1, executor);
+    return *m_client;
+  }
+  client_t& getClient() { return *m_client; }
+  bool hasClient() const { return static_cast<bool>(m_client); }
+  std::unique_ptr<client_t> releaseClient() { return std::move(m_client); }
+
+  template <typename Handler>
+  void asyncHandshake(Handler&& handler)
+  {
+    using boost::asio::ip::tcp;
+    LateWriteSocket::base& socket = m_client->next_layer();
+    socket.async_connect(
+        tcp::endpoint(boost::asio::ip::address_v4::loopback(), uint16_t(m_port)),
+        [this, handler = std::forward<Handler>(handler)](boost::system::error_code ec) mutable {
+          if (!ec)
+            m_client->underlying_accepted();
+          handler(ec);
+        });
+  }
+
+protected:
+  std::unique_ptr<client_t> m_client;
+};
 
 TEST(MqttAuthorizationTest, constructs_permissions_without_dynamic_allocation)
 {
@@ -433,4 +519,226 @@ TEST_F(MqttIsolatedUnitTest, mqtt_client_should_publish_last_will)
 
   willClient->forceClose();
   ASSERT_TRUE(waitFor(5s, [&]() { return subscriber->received("LastWill", "unavailable"); }));
+}
+
+// The agent runs its io_context on several worker threads. async_mqtt clients are not safe to share
+// between threads, and an acknowledgement handled before its waiter is registered is lost, which
+// silently ends the stream of publishes that waits for it. Every stream must keep completing.
+TEST_F(MqttIsolatedUnitTest, publish_streams_should_not_stall_with_multiple_worker_threads)
+{
+  constexpr int StreamCount = 3;
+  constexpr int WorkerCount = 4;
+
+  ConfigOptions options {{ServerIp, "127.0.0.1"s}, {MqttPort, 0}, {MqttTls, false}};
+
+  // Run the broker by itself on one thread so only the client is exercised by many threads.
+  boost::asio::io_context brokerContext;
+  auto brokerWork = boost::asio::make_work_guard(brokerContext);
+  auto broker = make_shared<mtconnect::mqtt_server::MqttTcpServer>(brokerContext, options);
+  ASSERT_TRUE(broker->start());
+  std::thread brokerThread([&brokerContext]() { brokerContext.run(); });
+
+  boost::asio::io_context workerContext;
+  auto workerWork = boost::asio::make_work_guard(workerContext);
+
+  ConfigOptions clientOptions(options);
+  clientOptions[MqttPort] = int(broker->getPort());
+  auto client = make_shared<MqttTcpClient>(workerContext, clientOptions,
+                                           make_unique<ClientHandler>());
+
+  std::vector<std::thread> workers;
+  for (int i = 0; i < WorkerCount; i++)
+    workers.emplace_back([&workerContext]() { workerContext.run(); });
+
+  client->start();
+  for (int i = 0; i < 500 && !client->isConnected(); i++)
+    std::this_thread::sleep_for(10ms);
+  EXPECT_TRUE(client->isConnected());
+
+  const string payload(20000, 'x');
+  std::atomic<bool> publishing {true};
+  std::array<std::atomic<int>, StreamCount> completed {};
+  std::function<void(int)> publishNext = [&](int stream) {
+    client->asyncPublish("stream/" + to_string(stream), payload, [&, stream](std::error_code ec) {
+      if (!ec)
+        completed[stream]++;
+      if (publishing)
+        publishNext(stream);
+    });
+  };
+  for (int i = 0; i < StreamCount; i++)
+    boost::asio::post(workerContext, [&publishNext, i]() { publishNext(i); });
+
+  std::this_thread::sleep_for(3s);
+  std::array<int, StreamCount> before;
+  for (int i = 0; i < StreamCount; i++)
+    before[i] = completed[i];
+  std::this_thread::sleep_for(1s);
+  for (int i = 0; i < StreamCount; i++)
+    EXPECT_GT(completed[i], before[i]) << "stream " << i << " stalled";
+
+  publishing = false;
+  std::this_thread::sleep_for(200ms);
+  client->stop();
+
+  workerWork.reset();
+  workerContext.stop();
+  for (auto& w : workers)
+    w.join();
+  client.reset();
+
+  boost::asio::post(brokerContext, [&broker]() { broker->stop(); });
+  brokerWork.reset();
+  std::this_thread::sleep_for(100ms);
+  brokerContext.stop();
+  brokerThread.join();
+}
+
+// The acknowledgement can be handled before the completion of the write it answers, even when one
+// thread runs the client. The publish must still complete.
+TEST_F(MqttIsolatedUnitTest, should_complete_publish_acknowledged_before_write_completes)
+{
+  ConfigOptions options {{ServerIp, "127.0.0.1"s}, {MqttPort, 0}, {MqttTls, false}};
+  createServer(options);
+  startServer();
+
+  ConfigOptions clientOptions(options);
+  clientOptions[MqttPort] = int(m_port);
+  auto client = make_shared<LateWriteClient>(m_agentTestHelper->m_ioContext, clientOptions,
+                                             make_unique<ClientHandler>());
+  client->start();
+  // The broker and the callbacks run on this thread, the client on its own.
+  ASSERT_TRUE(waitFor(5s, [&]() { return client->isConnected(); }));
+
+  std::map<MqttClient::QOS, int> completed;
+  for (auto qos : {MqttClient::QOS::at_most_once, MqttClient::QOS::at_least_once,
+                   MqttClient::QOS::exactly_once})
+  {
+    for (int i = 0; i < 5; i++)
+      ASSERT_TRUE(client->asyncPublish(
+          "late/" + to_string(int(qos)), "payload",
+          [&completed, qos](std::error_code ec) {
+            EXPECT_FALSE(ec) << ec.message();
+            completed[qos]++;
+          },
+          false, qos));
+  }
+
+  waitFor(5s, [&]() {
+    return completed[MqttClient::QOS::at_most_once] == 5 &&
+           completed[MqttClient::QOS::at_least_once] == 5 &&
+           completed[MqttClient::QOS::exactly_once] == 5;
+  });
+  EXPECT_EQ(5, completed[MqttClient::QOS::at_most_once]);
+  EXPECT_EQ(5, completed[MqttClient::QOS::at_least_once]);
+  EXPECT_EQ(5, completed[MqttClient::QOS::exactly_once]);
+
+  client->stop();
+}
+
+// When Devices.xml changes the agent stops its worker threads, rebuilds the device model, and
+// restarts them without stopping the sinks. The connection must keep working through the pause, but
+// nothing may call back into the agent until its workers are running again.
+TEST_F(MqttIsolatedUnitTest, client_should_defer_callbacks_while_agent_context_is_paused)
+{
+  ConfigOptions options {{ServerIp, "127.0.0.1"s}, {MqttPort, 0}, {MqttTls, false}};
+  createServer(options);
+  startServer();
+
+  auto subscriber = make_shared<TcpClient>(m_agentTestHelper->m_ioContext, "127.0.0.1", m_port);
+  subscriber->m_clientId = "pause-subscriber";
+  subscriber->startConnect(std::nullopt, std::nullopt);
+  ASSERT_TRUE(waitFor(5s, [&]() { return subscriber->m_connackCode.has_value(); }));
+  subscriber->subscribe("paused");
+  ASSERT_TRUE(waitFor(5s, [&]() { return subscriber->m_subscribed; }));
+
+  // The broker runs on the helper's context, the client on its own agent context.
+  boost::asio::io_context agentContext;
+  auto work = boost::asio::make_work_guard(agentContext);
+  std::thread worker([&]() { agentContext.run(); });
+
+  ConfigOptions clientOptions(options);
+  clientOptions[MqttPort] = int(m_port);
+  auto client = make_shared<MqttTcpClient>(agentContext, clientOptions,
+                                           make_unique<ClientHandler>());
+  client->start();
+  EXPECT_TRUE(waitFor(5s, [&]() { return client->isConnected(); }));
+
+  // Pause the agent, as AsyncContext::pause() does.
+  agentContext.stop();
+  worker.join();
+
+  std::atomic<int> callbacks {0};
+  client->asyncPublish("paused", "still connected", [&](std::error_code ec) {
+    EXPECT_FALSE(ec);
+    callbacks++;
+  });
+  EXPECT_TRUE(waitFor(3s, [&]() { return subscriber->received("paused", "still connected"); }));
+  EXPECT_EQ(0, callbacks);
+
+  // Resume the agent.
+  agentContext.restart();
+  worker = std::thread([&]() { agentContext.run(); });
+  EXPECT_TRUE(waitFor(3s, [&]() { return callbacks == 1; }));
+
+  client->stop();
+  work.reset();
+  agentContext.stop();
+  worker.join();
+}
+
+// On an agent.cfg change the agent stops every sink and then waits, without a limit, for its
+// io_context to run out of work. A client with publishes in flight must not hold that up.
+TEST_F(MqttIsolatedUnitTest, stopping_client_should_release_agent_context)
+{
+  ConfigOptions options {{ServerIp, "127.0.0.1"s}, {MqttPort, 0}, {MqttTls, false}};
+  createServer(options);
+  startServer();
+
+  boost::asio::io_context agentContext;
+  auto work = boost::asio::make_work_guard(agentContext);
+  std::atomic<bool> finished {false};
+  std::thread worker([&]() {
+    agentContext.run();
+    finished = true;
+  });
+
+  ConfigOptions clientOptions(options);
+  clientOptions[MqttPort] = int(m_port);
+  auto client = make_shared<MqttTcpClient>(agentContext, clientOptions,
+                                           make_unique<ClientHandler>());
+  client->start();
+  EXPECT_TRUE(waitFor(5s, [&]() { return client->isConnected(); }));
+
+  // The broker is not being run here, so these are never acknowledged.
+  for (int i = 0; i < 20; i++)
+    client->asyncPublish("inflight", "x", [](std::error_code) {});
+
+  // The agent stops its sinks from one of its own workers.
+  boost::asio::post(agentContext, [&]() {
+    client->stop();
+    work.reset();
+  });
+
+  for (int i = 0; i < 300 && !finished; i++)
+    std::this_thread::sleep_for(10ms);
+  EXPECT_TRUE(finished) << "client left work on the agent context after stop";
+
+  agentContext.stop();
+  worker.join();
+}
+
+TEST_F(MqttIsolatedUnitTest, client_should_reconnect_when_started_again_after_stop)
+{
+  ConfigOptions options {{ServerIp, "127.0.0.1"s}, {MqttPort, 0}, {MqttTls, false}};
+  createServer(options);
+  startServer();
+  createClient(options, make_unique<ClientHandler>());
+  ASSERT_TRUE(startClient());
+
+  m_client->stop();
+  EXPECT_FALSE(m_client->isConnected());
+  EXPECT_FALSE(m_client->isRunning());
+
+  ASSERT_TRUE(startClient());
 }

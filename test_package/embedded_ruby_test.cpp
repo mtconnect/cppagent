@@ -464,4 +464,17 @@ $source.pipeline.splice_after('Start', $trans)
     ASSERT_TRUE(di);
     ASSERT_EQ("000/Controller:Controller/Path/Events/ControllerMode:mode", di->getTopic());
   }
+
+  // Reloading agent.cfg loads the configuration again in the same AgentConfiguration.
+  TEST_F(EmbeddedRubyTest, should_have_a_usable_vm_after_configuration_is_reloaded)
+  {
+    load("should_transform.rb");
+    load("should_transform.rb");
+
+    ASSERT_TRUE(RubyVM::hasVM());
+
+    auto mrb = RubyVM::rubyVM().state();
+    ASSERT_NE(nullptr, mrb);
+    ASSERT_FALSE(mrb_nil_p(mrb_gv_get(mrb, mrb_intern_lit(mrb, "$trans"))));
+  }
 }  // namespace

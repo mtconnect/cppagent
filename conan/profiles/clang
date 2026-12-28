@@ -1,9 +1,14 @@
 include(default)
 
+{# The default profile usually detects GCC on Linux, so set Clang explicitly. #}
+{% set compiler, version, _ = detect_api.detect_clang_compiler("/usr/bin/clang") %}
+
 [settings]
+compiler=clang
+compiler.version={{ detect_api.default_compiler_version("clang", version) }}
 compiler.libcxx=libstdc++11
 compiler.cppstd=20
 
-[env]
+[buildenv]
 CC=/usr/bin/clang
 CXX=/usr/bin/clang++

@@ -17,6 +17,8 @@
 
 #include "mqtt_service.hpp"
 
+#include <atomic>
+
 #include "mtconnect/configuration/config_options.hpp"
 #include "mtconnect/entity/entity.hpp"
 #include "mtconnect/entity/factory.hpp"
@@ -137,6 +139,9 @@ namespace mtconnect {
         if (m_client)
           m_client->stop();
 
+        // After the client has stopped, so no more samplers can be added.
+        cancelSamplers();
+
         m_currentTimer.cancel();
       }
 
@@ -162,19 +167,38 @@ namespace mtconnect {
             return false;
 
           auto client = m_client.lock();
-          return client && client->isRunning() && client->isConnected();
+          return !m_cancelled && client && client->isRunning() && client->isConnected();
         }
 
-        bool cancel() override { return true; }
+        bool cancel() override
+        {
+          m_cancelled = true;
+          return observation::AsyncObserver::cancel();
+        }
 
+        std::atomic<bool> m_cancelled {false};
         DevicePtr m_device;
         std::weak_ptr<MqttClient> m_client;
         std::weak_ptr<sink::Sink>
             m_sink;  //!  weak shared pointer to the sink. handles shutdown timer race
       };
 
+      void MqttService::cancelSamplers()
+      {
+        decltype(m_samplers) samplers;
+        {
+          std::lock_guard<std::mutex> lock(m_samplerMutex);
+          samplers.swap(m_samplers);
+        }
+        for (auto& sampler : samplers)
+          sampler->cancel();
+      }
+
       void MqttService::pubishInitialContent()
       {
+        // The samplers from the previous connection would publish every sample again.
+        cancelSamplers();
+
         using std::placeholders::_1;
         for (auto& dev : m_sinkContract->getDevices())
         {
@@ -200,6 +224,13 @@ namespace mtconnect {
           sampler->observe(seq, [this](const std::string& id) {
             return m_sinkContract->getDataItemById(id).get();
           });
+
+          {
+            std::lock_guard<std::mutex> lock(m_samplerMutex);
+            if (!m_client->isRunning())
+              return;
+            m_samplers.push_back(sampler);
+          }
           publishSample(sampler);
         }
       }

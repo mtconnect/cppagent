@@ -19,6 +19,7 @@
 // Keep this comment to keep gtest.h above. (clang-format off/on is not working here!)
 
 #include <string>
+#include <thread>
 
 #include <nlohmann/json.hpp>
 
@@ -432,4 +433,44 @@ TEST_F(MqttSinkTest, mqtt_sink_should_publish_agent_device)
   ASSERT_TRUE(waitFor(60s, [&service]() { return service->isConnected(); }));
 
   ASSERT_TRUE(waitFor(1s, [&gotDevice]() { return gotDevice; }));
+}
+
+// The agent waits for its workers to run out of work when agent.cfg changes. A sample stream that is
+// waiting for observations must not hold them until its heartbeat of 10 minutes.
+TEST_F(MqttSinkTest, mqtt_sink_should_not_hold_context_after_stop)
+{
+  // The broker has its own context so only the agent's work is left on the agent's.
+  boost::asio::io_context brokerContext;
+  auto brokerGuard = boost::asio::make_work_guard(brokerContext);
+  ConfigOptions brokerOptions {
+      {ServerIp, "127.0.0.1"s}, {MqttPort, 0}, {MqttTls, false}, {AutoAvailable, false}};
+  auto broker = make_shared<mtconnect::mqtt_server::MqttTcpServer>(brokerContext, brokerOptions);
+  ASSERT_TRUE(broker->start());
+  m_port = broker->getPort();
+  std::thread brokerThread([&brokerContext]() { brokerContext.run(); });
+
+  createAgent();
+  auto service = m_agentTestHelper->getMqttService();
+  bool connected = waitFor(10s, [&service]() { return service->isConnected(); });
+
+  // Let the streams publish and start waiting for the next observation
+  auto& context = m_agentTestHelper->m_ioContext;
+  context.run_for(1s);
+
+  for (auto source : m_agentTestHelper->getAgent()->getSources())
+    source->stop();
+  for (auto sink : m_agentTestHelper->getAgent()->getSinks())
+    sink->stop();
+
+  context.removeGuard();
+  context.run_for(5s);
+  bool drained = context.get().stopped();
+  context.restart();
+
+  brokerGuard.reset();
+  brokerContext.stop();
+  brokerThread.join();
+
+  EXPECT_TRUE(connected);
+  EXPECT_TRUE(drained) << "work was left on the agent's context";
 }

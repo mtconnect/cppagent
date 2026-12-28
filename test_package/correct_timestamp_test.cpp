@@ -195,13 +195,16 @@ TEST_F(CorrectTimestampTest, should_handle_timestamp_in_the_future)
   }
 
   {
+    auto before = chrono::system_clock::now();
     auto os = observe({"a", "READY"}, now);
+    auto after = chrono::system_clock::now();
     auto list = os->getValue<EntityList>();
     ASSERT_EQ(1, list.size());
 
+    // The timestamp is replaced with the time the observation was processed
     auto obs = dynamic_pointer_cast<Observation>(list.front());
-    ASSERT_LT(now, obs->getTimestamp());
-    ASSERT_GT(now + 10ms, obs->getTimestamp());
+    ASSERT_LE(before, obs->getTimestamp());
+    ASSERT_GE(after, obs->getTimestamp());
   }
 
   {

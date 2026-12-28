@@ -8,24 +8,25 @@ The agent supports multiple industrial communication models (SHDR, JSON, MQTT), 
 
 # 📑 Table of Contents
 
-- [Overview](#overview)
-- [Key Features](#key-features)
-- [Architecture](#architecture)
-- [Quick Start](#quick-start)
+- [Overview](#-overview)
+- [Key Features](#-key-features)
+- [Architecture](#-architecture)
+- [Quick Start](#-quick-start)
 - [Building From Source](#building-from-source)
-- [Basic Configuration](#basic-configuration)
-- [Advanced Configuration](#advanced-configuration)
+- [Basic Configuration](#-basic-configuration)
+- [Advanced Configuration](#-advanced-configuration)
   - [Multiple Adapters](#multiple-adapters)
   - [HTTP & TLS](#http--tls)
   - [MQTT](#mqtt)
+    - [Embedded MQTT Broker Adapter](#embedded-mqtt-broker-adapter)
   - [Ruby Extensions](#ruby-extensions)
-- [Sample Outputs](#sample-outputs)
-- [Directory Structure](#directory-structure)
-- [Troubleshooting](#troubleshooting)
-- [Contributing](#contributing)
-- [Version History](#version-history)
-- [Useful Links](#useful-links)
-- [License](#license)
+- [Sample Outputs](#-sample-outputs)
+- [Configuration Parameters](#configuration-parameters)
+- [Troubleshooting](#-troubleshooting)
+- [Contributing](#-contributing)
+- [Version History](#-version-history)
+- [Useful Links](#-useful-links)
+- [License](#-license)
 
 ---
 
@@ -42,7 +43,7 @@ By handling multiple adapters, buffering high-frequency data, supporting secure 
 ### 🔌 Wide Input Support
 
 - SHDR adapters for CNC interoperability
-- MQTT ingestion for IoT environments
+- MQTT ingestion for IoT environments, from an external broker or with the agent as the broker
   - Native JSON input for modern sensors and custom connectors
   - Customizable JSON handling for propriatary models
 
@@ -50,6 +51,7 @@ By handling multiple adapters, buffering high-frequency data, supporting secure 
 
 - REST HTTP server for `/probe`, `/current`, `/sample`, and `/assets` APIs
 - WebSocket streaming for real-time dashboards
+- MTConnect Exchange Package (`.mep`) downloads for offline inspection
 - TLS support for secure communication
 - MQTT output using flattended or hierarchial topics
 
@@ -109,6 +111,12 @@ This section helps developers get up and running with the agent in minutes.
 
 Pre-built binaries for Windows and Linux platforms are available on the [Releases](https://github.com/mtconnect/cppagent/releases) page.
 
+Starting with version 2.8.0.9, each release also includes a CycloneDX SBOM, SHA-256 checksums, and signed build provenance. To check that a download was built by this repository, use the [GitHub CLI](https://cli.github.com):
+
+```bash
+gh attestation verify <downloaded-file> --repo mtconnect/cppagent
+```
+
 ### 2. Instructions for using Windows Binaries
 
 1. Download the latest `.zip` release for Windows.
@@ -144,9 +152,9 @@ C> agent.exe run agent.cfg
 
 ## Building From Source
 
-Building from source requires cloning the repo and then using Docker commands.
+See [BUILD.md](BUILD.md) for how to build the agent on Windows, macOS, and Linux, or with Docker.
 
-To see the full process, check out the [Wiki Page for Building From Source](https://github.com/mtconnect/cppagent/wiki/Building-From-Source).
+More background is available on the [Wiki Page for Building From Source](https://github.com/mtconnect/cppagent/wiki/Building-From-Source).
 
 ---
 
@@ -237,38 +245,71 @@ TLS enables the agent to serve MTConnect data securely using certificates.
 Example configuration:
 
 ```
-TlsDefaults {
-  PrivateKeyFile = server.key
-  CertificateFile = server.crt
-  VerifyClientCertificate = true
-}
+TlsCertificateChain = server.crt
+TlsPrivateKey = server.key
+TlsDHKey = dh2048.pem
 ```
 
-After configuration, the agent serves encrypted data over `https://`.
+These are top level settings. After configuration, the agent serves encrypted data over `https://`.
+
+> **All three settings are required.** If any of them is missing, including `TlsDHKey`, the agent starts without HTTPS and does not log an error. When TLS is enabled, the log contains `Initializing TLS support`.
+
+To create the `TlsDHKey` file:
+
+```bash
+openssl dhparam -out dh2048.pem 2048
+```
+
+Optional settings:
+
+* `TlsOnly = true` refuses unencrypted connections.
+* `TlsVerifyClientCertificate = true` with `TlsClientCAs` only accepts clients with a valid certificate.
+* `TlsCertificatePassword` is the password for the private key, if it has one.
+
+The [embedded MQTT broker adapter](#embedded-mqtt-broker-adapter) uses the same certificate settings, but there `TlsDHKey` is optional.
 
 ---
 
 ## MQTT
 
-The agent supports MQTT ingestion for devices or sensors that publish data to a broker instead of using SHDR.
+The agent can read data from an MQTT broker, publish MTConnect data to one, or act as the broker itself.
 
 Use MQTT when:
 
-- you have applications that already using MQTT
+- you have applications that already use MQTT
 - you want to publish data from a local broker to the cloud
 - you want a lightweight protocol for high-frequency data
 
-The agent requires the broker address, topics, and connection details:
+To ingest data that devices or sensors publish to a broker, add an adapter with `Protocol = mqtt`:
 
 ```
-MqttService {
-  Host = tcp://broker:1883
-  Topics = factory/mtconnect/#
-  ClientId = agent01
+Adapters {
+  Sensors {
+    Protocol = mqtt
+    Device = Mill
+    Topics = factory/mill/#
+    MqttHost = broker.example.com
+    MqttPort = 1883
+  }
 }
 ```
 
 Additional message mapping rules may be needed depending on your topic structure and payload format.
+
+To publish the probe, current, sample, and asset documents to a broker, add the `MqttService` sink:
+
+```
+Sinks {
+  MqttService {
+    MqttHost = broker.example.com
+    MqttPort = 1883
+    MqttCurrentInterval = 10000ms
+    MqttSampleInterval = 500ms
+  }
+}
+```
+
+The agent connects to external brokers using MQTT 3.1.1. Each connection runs on its own thread, in addition to those set by `WorkerThreads`.
 
 ### Embedded MQTT Broker Adapter
 
@@ -296,7 +337,7 @@ Adapters {
 * A JSON payload is ingested for the device named by a segment of its topic (name or uuid), eg. `Lathe/data`, and otherwise for the adapter's `Device`. Device keys inside the JSON still take precedence.
 * Listener, transport, and credential settings (`MqttHost`, `MqttPort`, `MqttTls`, `MqttWs`, `MqttUserName`, `MqttPassword`, `MqttBrokerSecurity`) are only read from the adapter block, so they do not conflict with the MQTT sink settings. TLS certificate settings fall back to the top level values.
 * `TlsVerifyClientCertificate = true` with `TlsClientCAs` rejects TLS clients without a valid client certificate. `TlsCertificatePassword` and `TlsDHKey` are optional.
-* `MqttBrokerSecurity` is the path to an mqtt_cpp broker security JSON file for multiple users, salted `sha256` passwords, groups, and per-topic publish/subscribe ACLs. It replaces `MqttUserName`/`MqttPassword`. For example:
+* `MqttBrokerSecurity` is the path to an `async_mqtt` broker security JSON file for multiple users, salted `sha256` passwords, groups, and per-topic publish/subscribe ACLs. It replaces `MqttUserName`/`MqttPassword`. For example:
 
   ```
   {
@@ -551,6 +592,21 @@ This repository typically follows GitHub Flow:
 > Note: We need to have links to the configuration docs for all the options. We can reference the wiki.
 
 # 📝 Version History
+
+### Version 2.8
+
+* Added MTConnect Exchange Package (MEP 1.0) downloads with `/current/mep` and `/sample/mep`. (2.8.0.9)
+* Replaced the unsupported `mqtt_cpp` library with `async_mqtt`. No configuration changes are needed. (2.8.0.9)
+* Fixed reloading `agent.cfg` when using MQTT or Ruby transforms. (2.8.0.9)
+* Releases include SBOMs, checksums, and signed build provenance. (2.8.0.9)
+* Fixed two WebSocket security issues: [GHSA-vw7q-qc2r-cf92](https://github.com/mtconnect/cppagent/security/advisories/GHSA-vw7q-qc2r-cf92) and [GHSA-5qr8-cfvx-c7vx](https://github.com/mtconnect/cppagent/security/advisories/GHSA-5qr8-cfvx-c7vx). (2.8.0.7)
+* Added the [embedded MQTT broker adapter](#embedded-mqtt-broker-adapter) and `DisconnectRemovesAllAssets`. (2.8.0.5)
+* Added an HTML viewer for web browsers, set with `BrowserView`. (2.8.0.4)
+* Header `creationTime` has microsecond resolution, and `MonitorResources` logs open files and memory use. (2.8.0.1)
+
+Version 2.8.0.8 was withdrawn because of problems in its MQTT support. Use 2.8.0.9 or later.
+
+See the [2.8.0.9 release notes](docs/release_notes/RELEASE_NOTES_2.8.0.9.md) for details, including changes for projects that link against the agent library.
 
 ### Version 2.7
 

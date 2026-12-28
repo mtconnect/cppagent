@@ -136,8 +136,54 @@ protected:
     return pred();
   }
 
+  /// @brief Create a client that does not use the agent's context
+  template <typename Client>
+  shared_ptr<Client> device()
+  {
+    return make_shared<Client>(m_deviceContext, "127.0.0.1", m_adapter->getPort());
+  }
+
+  bool connectDevice(const shared_ptr<TestMqttClientBase>& client)
+  {
+    client->startConnect(nullopt, nullopt);
+    return waitFor(5s, [&]() {
+      m_deviceContext.restart();
+      m_deviceContext.run_for(10ms);
+      return client->m_connackCode == am::connect_return_code::accepted;
+    });
+  }
+
+  /// @brief Open a socket to the broker and send some bytes
+  boost::asio::ip::tcp::socket openSocket(const string& data = "")
+  {
+    using boost::asio::ip::tcp;
+    tcp::socket socket(m_deviceContext);
+    socket.connect(tcp::endpoint(boost::asio::ip::address_v4::loopback(), m_adapter->getPort()));
+    boost::asio::write(socket, boost::asio::buffer(data));
+    return socket;
+  }
+
+  /// @brief Stop the sources and sinks as the agent does before reloading its configuration
+  /// @return `true` if there is no work left on the agent's context
+  bool stopAndDrain()
+  {
+    auto agent = m_agentTestHelper->getAgent();
+    for (auto source : agent->getSources())
+      source->stop();
+    for (auto sink : agent->getSinks())
+      sink->stop();
+
+    auto& context = m_agentTestHelper->m_ioContext;
+    context.removeGuard();
+    context.run_for(8s);
+    bool drained = context.get().stopped();
+    context.restart();
+    return drained;
+  }
+
   boost::asio::io_context& ioc() { return m_agentTestHelper->m_ioContext.get(); }
 
+  boost::asio::io_context m_deviceContext;
   std::unique_ptr<AgentTestHelper> m_agentTestHelper;
   std::shared_ptr<MqttBrokerAdapter> m_adapter;
   std::list<std::shared_ptr<TestMqttClientBase>> m_clients;
@@ -336,4 +382,78 @@ TEST_F(MqttBrokerAdapterTest, should_accept_websocket_tls_connections)
 
   publish(client, "LinuxCNC/line", "407");
   ASSERT_TRUE(waitForValue("p3", "407"));
+}
+
+// A reload of the configuration waits for all the work on the agent's context to finish, so the
+// adapter must not leave any timers running and must disconnect the devices when it stops.
+TEST_F(MqttBrokerAdapterTest, should_not_hold_context_after_stop)
+{
+  startBroker({});
+
+  ASSERT_TRUE(stopAndDrain());
+}
+
+TEST_F(MqttBrokerAdapterTest, should_disconnect_devices_when_stopped)
+{
+  startBroker({});
+  auto client = device<TcpClient>();
+  ASSERT_TRUE(connectDevice(client));
+
+  ASSERT_TRUE(stopAndDrain());
+}
+
+TEST_F(MqttBrokerAdapterTest, should_disconnect_tls_devices_when_stopped)
+{
+  startBroker(
+      {{MqttTls, "true"}, {TlsCertificateChain, ServerCertFile}, {TlsPrivateKey, ServerKeyFile}});
+  auto client = device<TlsClient>();
+  ASSERT_TRUE(connectDevice(client));
+
+  ASSERT_TRUE(stopAndDrain());
+}
+
+TEST_F(MqttBrokerAdapterTest, should_disconnect_websocket_devices_when_stopped)
+{
+  startBroker({{MqttWs, "true"}});
+  auto client = device<WsClient>();
+  ASSERT_TRUE(connectDevice(client));
+
+  ASSERT_TRUE(stopAndDrain());
+}
+
+TEST_F(MqttBrokerAdapterTest, should_disconnect_websocket_tls_devices_when_stopped)
+{
+  startBroker({{MqttWs, "true"},
+               {MqttTls, "true"},
+               {TlsCertificateChain, ServerCertFile},
+               {TlsPrivateKey, ServerKeyFile}});
+  auto client = device<WssClient>();
+  ASSERT_TRUE(connectDevice(client));
+
+  ASSERT_TRUE(stopAndDrain());
+}
+
+TEST_F(MqttBrokerAdapterTest, should_disconnect_unfinished_handshakes_when_stopped)
+{
+  startBroker(
+      {{MqttTls, "true"}, {TlsCertificateChain, ServerCertFile}, {TlsPrivateKey, ServerKeyFile}});
+  auto socket = openSocket();
+  m_agentTestHelper->m_ioContext.run_for(200ms);
+
+  ASSERT_TRUE(stopAndDrain());
+}
+
+// An MQTT 5 device can ask the broker to keep its session after it disconnects
+TEST_F(MqttBrokerAdapterTest, should_not_wait_for_sessions_to_expire_when_stopped)
+{
+  startBroker({});
+  // CONNECT, version 5, keep alive 60s, session expiry interval 3600s, client id "v5"
+  auto socket = openSocket("\x10\x14\x00\x04MQTT\x05\x00\x00\x3c\x05\x11\x00\x00\x0e\x10\x00\x02v5"s);
+  ASSERT_TRUE(waitFor(5s, [&]() { return socket.available() > 0; }));
+  char connack[4] {};
+  boost::asio::read(socket, boost::asio::buffer(connack));
+  ASSERT_EQ(0x20, connack[0]);
+  ASSERT_EQ(0, connack[3]) << "the connection was refused";
+
+  ASSERT_TRUE(stopAndDrain());
 }

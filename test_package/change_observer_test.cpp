@@ -506,4 +506,28 @@ namespace mtconnect {
     waitFor([&] { return called; });
     ASSERT_FALSE(called);
   }
+
+  // A response can complete on one thread while the observer is cancelled on another.
+  TEST_F(AsyncObserverTest, should_not_wait_after_it_is_cancelled)
+  {
+    FilterSet filter {"a", "b"};
+    shared_ptr<MockObserver> observer {
+        make_shared<MockObserver>(*m_strand, m_buffer, std::move(filter), 100ms, 200ms)};
+
+    addObservations(3);
+    observer->observe(4, [this](const string& id) { return m_signalers[id].get(); });
+    ASSERT_TRUE(observer->isEndOfBuffer());
+
+    bool called {false};
+    observer->m_handler = [&](std::shared_ptr<AsyncObserver> obs) {
+      called = true;
+      return obs->getSequence();
+    };
+
+    observer->cancel();
+    observer->handlerCompleted();
+
+    m_context->run_for(500ms);
+    ASSERT_FALSE(called);
+  }
 }  // namespace mtconnect

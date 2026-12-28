@@ -35,11 +35,12 @@ namespace mtconnect {
     template class AGENT_LIB_API MqttClientImpl<MqttTlsWSClient>;
 
     // Out-of-line destructors: destroying the std::unique_ptr<client_t> member
-    // instantiates ~am::client<> here (once) instead of in every TU that
-    // constructs a client via make_shared.
-    MqttTcpClient::~MqttTcpClient() = default;
-    MqttTlsClient::~MqttTlsClient() = default;
-    MqttWSClient::~MqttWSClient() = default;
-    MqttTlsWSClient::~MqttTlsWSClient() = default;
+    // instantiates ~am::endpoint<> here (once) instead of in every TU that
+    // constructs a client via make_shared. They stop the client's thread first,
+    // since it uses that member.
+    MqttTcpClient::~MqttTcpClient() { stop(); }
+    MqttTlsClient::~MqttTlsClient() { stop(); }
+    MqttWSClient::~MqttWSClient() { stop(); }
+    MqttTlsWSClient::~MqttTlsWSClient() { stop(); }
   }  // namespace mqtt_client
 }  // namespace mtconnect

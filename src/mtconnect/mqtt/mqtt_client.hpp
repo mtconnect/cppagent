@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <atomic>
+
 #include "mtconnect/config.hpp"
 #include "mtconnect/source/adapter/adapter.hpp"
 #include "mtconnect/source/adapter/adapter_pipeline.hpp"
@@ -27,6 +29,9 @@ namespace mtconnect {
     class MqttClient;
 
     /// @brief MQTT Cient Handler for to know the status of the client connection
+    ///
+    /// Handlers are always called on the agent's `io_context`, one at a time and in order. They are
+    /// held back while the agent's workers are paused and are not called after the client stops.
     struct ClientHandler
     {
       using Connect = std::function<void(std::shared_ptr<MqttClient>)>;
@@ -101,11 +106,11 @@ namespace mtconnect {
 
       /// @brief Mqtt Client is connected
       /// @return bool Either Client is sucessfully connected or not
-      auto isConnected() { return m_connected; }
+      bool isConnected() const { return m_connected; }
 
       /// @brief Mqtt Client is Running
       /// @return bool Either Client is sucessfully running or not
-      auto isRunning() { return m_running; }
+      bool isRunning() const { return m_running; }
 
       /// @brief set the Mqtt Client is completly connected
       void connectComplete() { m_connected = true; }
@@ -119,8 +124,9 @@ namespace mtconnect {
       std::optional<std::string> m_willTopic;
       std::optional<std::string> m_willPayload;
 
-      bool m_running {false};
-      bool m_connected {false};
+      // Read by the agent's worker threads and the client's own thread
+      std::atomic<bool> m_running {false};
+      std::atomic<bool> m_connected {false};
     };
 
   }  // namespace mqtt_client
