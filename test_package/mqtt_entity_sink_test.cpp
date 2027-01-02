@@ -214,9 +214,9 @@ TEST_F(MqttEntitySinkTest, mqtt_entity_sink_should_use_flat_topic_structure)
 
   size_t messageCount = 0;
   auto handler = make_unique<ClientHandler>();
-  handler->m_receive = [&messageCount, &gotMessage, &receivedTopic](
-                           std::shared_ptr<MqttClient>, const std::string& topic,
-                           const std::string& payload) {
+  handler->m_receive = [&messageCount, &gotMessage, &receivedTopic](std::shared_ptr<MqttClient>,
+                                                                    const std::string& topic,
+                                                                    const std::string& payload) {
     receivedTopic = topic;
     std::cout << "Received topic: " << topic << " payload: " << payload << std::endl;
     if (topic.find("MTConnect/Devices/") == 0 && topic.find("/Observations/") != std::string::npos)

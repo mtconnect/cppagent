@@ -335,7 +335,7 @@ namespace mtconnect {
         }
         else
         {
-          auto &printers = m_sinkContract->getPrinters();
+          auto& printers = m_sinkContract->getPrinters();
           auto it = printers.find("xml");
           if (it != printers.end())
             xml = &(*it);

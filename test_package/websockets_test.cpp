@@ -382,8 +382,9 @@ TEST_F(WebsocketsTest, should_return_error_when_bad_json_is_sent)
 // GHSA-vw7q-qc2r-cf92: deeply nested JSON must not exhaust the stack.
 TEST_F(WebsocketsTest, should_return_error_when_deeply_nested_json_is_sent)
 {
-  m_server->addRouting({boost::beast::http::verb::get, "/sample?interval={integer}",
-                        [](SessionPtr, RequestPtr) { return true; }})
+  m_server
+      ->addRouting({boost::beast::http::verb::get, "/sample?interval={integer}",
+                    [](SessionPtr, RequestPtr) { return true; }})
       .command("sample");
   m_server->addCommands();
 
@@ -403,8 +404,9 @@ TEST_F(WebsocketsTest, should_return_error_when_deeply_nested_json_is_sent)
 TEST_F(WebsocketsTest, should_return_error_when_array_parameter_has_non_string_values)
 {
   bool called {false};
-  m_server->addRouting({boost::beast::http::verb::get, "/sample?interval={integer}",
-                        [&](SessionPtr, RequestPtr) { return called = true; }})
+  m_server
+      ->addRouting({boost::beast::http::verb::get, "/sample?interval={integer}",
+                    [&](SessionPtr, RequestPtr) { return called = true; }})
       .command("sample");
   m_server->addCommands();
 
@@ -421,22 +423,24 @@ TEST_F(WebsocketsTest, should_return_error_when_array_parameter_has_non_string_v
 
   ASSERT_TRUE(m_client->m_done);
   ASSERT_FALSE(called);
-  ASSERT_EQ("InvalidRequest: Websocket Read Error: array parameter 'path' must contain only strings",
-            m_client->m_result);
+  ASSERT_EQ(
+      "InvalidRequest: Websocket Read Error: array parameter 'path' must contain only strings",
+      m_client->m_result);
 }
 
 TEST_F(WebsocketsTest, should_accept_empty_array_parameter)
 {
   string path {"unset"};
-  m_server->addRouting({boost::beast::http::verb::get, "/sample?path={string}&interval={integer}",
-                        [&](SessionPtr session, RequestPtr request) {
-                          path = request->parameter<string>("path").value_or("missing");
-                          ResponsePtr resp = make_unique<Response>(status::ok);
-                          resp->m_body = "ok";
-                          resp->m_requestId = request->m_requestId;
-                          session->writeResponse(std::move(resp), []() {});
-                          return true;
-                        }})
+  m_server
+      ->addRouting({boost::beast::http::verb::get, "/sample?path={string}&interval={integer}",
+                    [&](SessionPtr session, RequestPtr request) {
+                      path = request->parameter<string>("path").value_or("missing");
+                      ResponsePtr resp = make_unique<Response>(status::ok);
+                      resp->m_body = "ok";
+                      resp->m_requestId = request->m_requestId;
+                      session->writeResponse(std::move(resp), []() {});
+                      return true;
+                    }})
       .command("sample");
   m_server->addCommands();
 
@@ -445,8 +449,7 @@ TEST_F(WebsocketsTest, should_accept_empty_array_parameter)
 
   asio::spawn(m_context,
               std::bind(&Client::request, m_client.get(),
-                        R"({"id": "1", "request": "sample", "path": []})"s,
-                        std::placeholders::_1),
+                        R"({"id": "1", "request": "sample", "path": []})"s, std::placeholders::_1),
               boost::asio::detached);
 
   m_client->waitFor(2s, [this]() { return m_client->m_done; });

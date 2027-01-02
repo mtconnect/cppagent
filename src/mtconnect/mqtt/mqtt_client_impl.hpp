@@ -17,15 +17,12 @@
 
 #include <boost/algorithm/string.hpp>
 #include <boost/log/trivial.hpp>
-#include <boost/thread.hpp>
 #include <boost/uuid/name_generator_sha1.hpp>
 
 #include <chrono>
 #include <functional>
 #include <inttypes.h>
-#include <map>
 #include <memory>
-#include <mutex>
 #include <random>
 #include <utility>
 
@@ -35,7 +32,6 @@
 #include <async_mqtt/asio_bind/predefined_layer/wss.hpp>
 
 #include "mqtt_client.hpp"
-#include "mtconnect/configuration/async_context.hpp"
 #include "mtconnect/configuration/config_options.hpp"
 #include "mtconnect/source/adapter/adapter.hpp"
 #include "mtconnect/source/adapter/mqtt/mqtt_adapter.hpp"
@@ -53,6 +49,34 @@ namespace mtconnect {
   namespace mqtt_client {
     namespace am = async_mqtt;
 
+    /// @brief The async_mqtt client for a concrete client, which is incomplete in its base
+    template <typename Derived>
+    struct MqttClientTransport;
+
+    class MqttTcpClient;
+    class MqttTlsClient;
+    class MqttWSClient;
+    class MqttTlsWSClient;
+
+    template <typename Protocol>
+    struct MqttClientType
+    {
+      using client_t = am::client<am::protocol_version::v3_1_1, Protocol>;
+    };
+
+    template <>
+    struct MqttClientTransport<MqttTcpClient> : MqttClientType<am::protocol::mqtt>
+    {};
+    template <>
+    struct MqttClientTransport<MqttTlsClient> : MqttClientType<am::protocol::mqtts>
+    {};
+    template <>
+    struct MqttClientTransport<MqttWSClient> : MqttClientType<am::protocol::ws>
+    {};
+    template <>
+    struct MqttClientTransport<MqttTlsWSClient> : MqttClientType<am::protocol::wss>
+    {};
+
     /// @brief The Mqtt Client Source
     ///
     /// Ported from mqtt_cpp (handler-registration + push model) to async_mqtt
@@ -61,25 +85,20 @@ namespace mtconnect {
     /// The client speaks MQTT v3.1.1, matching the wire behavior of the previous
     /// mqtt_cpp client.
     ///
-    /// Acknowledgements: this uses `async_mqtt::endpoint` and not `async_mqtt::client`.
-    /// `client` starts to wait for a PUBACK, PUBCOMP, or SUBACK when the write of the
-    /// request completes, but the acknowledgement can be handled before that, even on
-    /// one thread, since the order in which the completion of a write and a read are
-    /// reported is up to the operating system. `client` drops such an acknowledgement
-    /// and the publish never completes. Here, the packet id is recorded in `m_pending`
-    /// before the request is sent, so the order does not matter.
+    /// Threading: an async_mqtt client may only be used by one thread at a time. The
+    /// async_mqtt client, the reconnect timer, and the handlers and publish callbacks
+    /// all run on a strand of the agent's `io_context`, so they use the agent's worker
+    /// threads and stop while those are paused. The public methods can be called from any
+    /// thread, they post to the strand.
     ///
-    /// Threading: an async_mqtt endpoint may not be shared between threads. Each client
-    /// has its own `io_context`, run by exactly one thread (see `Runtime`).
+    /// The strand is only sufficient with an async_mqtt that has the fix for
+    /// https://github.com/redboltz/async_mqtt/issues/462. Without it, an acknowledgement
+    /// that is handled before the completion of the write it answers is lost, and the
+    /// publish never completes.
     ///
-    /// - The async_mqtt endpoint, reconnect timer, and `m_pending` are only used on that
-    ///   thread while it is running.
-    /// - That thread never touches agent state. Handlers and publish callbacks are
-    ///   posted to a strand on the agent's `io_context`, so they are deferred while
-    ///   the agent pauses its workers to change the device model. The connection
-    ///   and its keep-alive continue during the pause.
-    /// - `stop()` joins the thread, so its handlers can safely use `this`. They must
-    ///   not own a `shared_ptr` to the client, or the thread could join itself.
+    /// Handlers own a `shared_ptr` to this, so it exists until `stop()` has closed the
+    /// connection. They also hold the connection they were started for and do nothing when
+    /// it is not the current one.
     template <typename Derived>
     class MqttClientImpl : public MqttClient
     {
@@ -98,7 +117,8 @@ namespace mtconnect {
           m_options(options),
           m_host(GetOption<std::string>(options, configuration::MqttHost).value_or("localhost")),
           m_port(GetOption<int>(options, configuration::MqttPort).value_or(1883)),
-          m_agentStrand(boost::asio::make_strand(ioContext))
+          m_strand(boost::asio::make_strand(ioContext)),
+          m_reconnectTimer(m_strand)
       {
         m_username = GetOption<std::string>(options, configuration::MqttUserName);
         m_password = GetOption<std::string>(options, configuration::MqttPassword);
@@ -133,60 +153,33 @@ namespace mtconnect {
           m_connectInterval = *ci;
       }
 
-      /// The concrete clients call `stop()` in their destructors, while the async_mqtt client they
-      /// own still exists.
       ~MqttClientImpl() = default;
+
+      using client_t = typename MqttClientTransport<Derived>::client_t;
 
       Derived& derived() { return static_cast<Derived&>(*this); }
 
-      /// @brief Start the Mqtt Client and the thread that runs it
+      /// @brief Start the Mqtt Client
       bool start() override
       {
         NAMED_SCOPE("MqttClient::start");
 
-        std::lock_guard<std::mutex> lifecycle(m_lifecycleMutex);
-        if (m_running)
-          return true;
-
-        // Created here and not in the constructor because the agent forks between the two when it
-        // is run as a daemon, and threads do not survive a fork.
-        auto runtime = std::make_shared<Runtime>();
-        {
-          std::lock_guard<std::mutex> lock(m_runtimeMutex);
-          m_runtime = runtime;
-        }
-        m_running = true;
-
-        boost::asio::post(runtime->m_context, [this]() { connect(); });
-        runtime->start();
+        if (!m_running.exchange(true))
+          boost::asio::post(m_strand, [this, self = shared_from_this()]() { connect(); });
 
         return true;
       }
 
-      /// @brief Stop the Mqtt Client. The client's thread has ended when this returns.
+      /// @brief Stop the Mqtt Client. Returns before the connection has been closed.
       void stop() override
       {
-        std::lock_guard<std::mutex> lifecycle(m_lifecycleMutex);
-        if (!m_running)
+        if (!m_running.exchange(false))
           return;
 
-        m_running = false;
         m_connected = false;
 
-        std::shared_ptr<Runtime> runtime;
-        {
-          std::lock_guard<std::mutex> lock(m_runtimeMutex);
-          runtime = std::move(m_runtime);
-        }
-
         // Runs after everything that has already been queued for publishing.
-        auto* raw = runtime.get();
-        boost::asio::post(raw->m_context, [this, raw]() { shutdown(*raw); });
-        runtime->join();
-
-        // The thread is gone, so the client can be destroyed here if shutdown() was not reached.
-        derived().releaseClient();
-        m_pending.reset();
+        boost::asio::post(m_strand, [this, self = shared_from_this()]() { shutdown(); });
       }
 
       /// @brief Subscribe Topic to the Mqtt Client
@@ -210,7 +203,7 @@ namespace mtconnect {
             return;
           }
 
-          auto pid = derived().getClient().acquire_unique_packet_id();
+          auto pid = m_client->acquire_unique_packet_id();
           if (!pid)
           {
             LOG(error) << "Subscribe failed: no packet id available for " << topic;
@@ -219,13 +212,14 @@ namespace mtconnect {
 
           std::vector<am::topic_subopts> entries;
           entries.emplace_back(topic, am::qos::at_least_once);
-          sendRequest(*pid, am::v3_1_1::subscribe_packet {*pid, am::force_move(entries)},
-                      [topic](am::error_code ec) {
-                        if (ec)
-                          LOG(error) << "Subscribe failed: " << topic << ": " << ec.message();
-                        else
-                          LOG(debug) << "Subscribed to: " << topic;
-                      });
+          m_client->async_subscribe(
+              am::v3_1_1::subscribe_packet {*pid, am::force_move(entries)},
+              [topic](am::error_code ec, auto) {
+                if (ec)
+                  LOG(error) << "Subscribe failed: " << topic << ": " << ec.message();
+                else
+                  LOG(debug) << "Subscribed to: " << topic;
+              });
         });
       }
 
@@ -242,7 +236,7 @@ namespace mtconnect {
       /// @brief Publish Topic to the Mqtt Client and call the async handler
       /// @param topic Publishing to the topic
       /// @param payload Publishing to the payload
-      /// @param callback called on the agent's `io_context` when the publish completes or fails. It
+      /// @param callback called on the client's strand when the publish completes or fails. It
       ///        is not called if the client is stopped first.
       /// @return `true` if the client is connected and the message was queued for publishing
       bool asyncPublish(const std::string& topic, const std::string& payload,
@@ -253,12 +247,6 @@ namespace mtconnect {
       }
 
     protected:
-      /// @brief Called with the result of a request
-      using Completion = std::function<void(am::error_code)>;
-
-      /// @brief The requests on one connection that have not been acknowledged, by packet id
-      using PendingRequests = std::map<am::packet_id_type, Completion>;
-
       static am::qos toQos(QOS qos)
       {
         switch (qos)
@@ -289,16 +277,13 @@ namespace mtconnect {
             });
       }
 
-      /// @brief Send a publish. Only called on the client's thread.
-      ///
-      /// The callback is always moved, never copied. It can own agent objects, such as a sampler
-      /// that is registered with data items, which must not be released on the client's thread.
+      /// @brief Send a publish. Only called on the strand.
       void publishOnClient(const std::string& topic, const std::string& payload, bool retain,
                            QOS qos, std::function<void(std::error_code)> callback)
       {
         if (!m_established)
         {
-          published(topic, boost::asio::error::not_connected, std::move(callback));
+          published(m_session, topic, boost::asio::error::not_connected, callback);
           return;
         }
 
@@ -306,75 +291,37 @@ namespace mtconnect {
         am::pub::opts opts {mqos};
         opts |= retain ? am::pub::retain::yes : am::pub::retain::no;
 
-        auto onDone = [this, topic](std::function<void(std::error_code)>&& cb) {
-          return [this, topic, cb = std::move(cb)](am::error_code ec) mutable {
-            published(topic, ec, std::move(cb));
-          };
-        };
-
-        if (mqos == am::qos::at_most_once)
+        am::packet_id_type pid = 0;
+        if (mqos != am::qos::at_most_once)
         {
-          // Not acknowledged, so it is complete once it has been written.
-          derived().getClient().async_send(am::v3_1_1::publish_packet {topic, payload, opts},
-                                           onDone(std::move(callback)));
-        }
-        else
-        {
-          auto pid = derived().getClient().acquire_unique_packet_id();
-          if (!pid)
+          auto unique = m_client->acquire_unique_packet_id();
+          if (!unique)
           {
             LOG(error) << "Publish failed: no packet id available for " << topic;
-            published(topic, boost::asio::error::no_buffer_space, std::move(callback));
+            published(m_session, topic, boost::asio::error::no_buffer_space, callback);
             return;
           }
-          sendRequest(*pid, am::v3_1_1::publish_packet {*pid, topic, payload, opts},
-                      onDone(std::move(callback)));
+          pid = *unique;
         }
+
+        m_client->async_publish(am::v3_1_1::publish_packet {pid, topic, payload, opts},
+                                [this, self = shared_from_this(), session = m_session, topic,
+                                 callback = std::move(callback)](am::error_code ec, auto) {
+                                  published(session, topic, ec, callback);
+                                });
       }
 
-      /// @brief Send a packet that the broker acknowledges. Only called on the client's thread.
-      /// @param pid the packet id of the request
-      /// @param packet the packet to send
-      /// @param completion called when the request is acknowledged or fails
-      template <typename Packet>
-      void sendRequest(am::packet_id_type pid, Packet&& packet, Completion&& completion)
+      /// @brief Report the result of a publish, unless the client has stopped since it was sent
+      void published(uint64_t session, const std::string& topic, am::error_code ec,
+                     const std::function<void(std::error_code)>& callback)
       {
-        // Must be done first, the acknowledgement can arrive before the write completes.
-        m_pending->insert_or_assign(pid, std::move(completion));
-
-        // Packet ids are reused by the next connection, so refer to the requests of this one.
-        derived().getClient().async_send(std::forward<Packet>(packet),
-                                         [pending = m_pending, pid](am::error_code ec) {
-                                           if (ec)
-                                             complete(*pending, pid, ec);
-                                         });
-      }
-
-      /// @brief Complete a request, if it has not been completed already
-      static void complete(PendingRequests& pending, am::packet_id_type pid, am::error_code ec)
-      {
-        if (auto request = pending.extract(pid))
-          request.mapped()(ec);
-      }
-
-      /// @brief Fail all the requests that can no longer be acknowledged
-      static void failAll(PendingRequests& pending)
-      {
-        for (auto& request : std::exchange(pending, {}))
-          request.second(boost::asio::error::operation_aborted);
-      }
-
-      /// @brief Report the result of a publish
-      void published(const std::string& topic, am::error_code ec,
-                     std::function<void(std::error_code)> callback)
-      {
+        if (!m_running || session != m_session)
+          return;
         if (ec)
           LOG(error) << "MqttClientImpl::publish: Publish failed to topic " << topic << ": "
                      << ec.message();
         if (callback)
-          postToAgent([callback = std::move(callback), ec](const std::shared_ptr<MqttClient>&) {
-            callback(ec);
-          });
+          callback(ec);
       }
 
       void connect()
@@ -384,24 +331,20 @@ namespace mtconnect {
         if (!m_running)
           return;
 
-        postToAgent([this](const std::shared_ptr<MqttClient>& self) {
-          if (m_handler && m_handler->m_connecting)
-            m_handler->m_connecting(self);
-        });
+        auto self = shared_from_this();
+        if (m_handler && m_handler->m_connecting)
+          m_handler->m_connecting(self);
 
         // Build a fresh client for each connection attempt so reconnects start
         // from a clean underlying transport.
         m_established = false;
-        m_pending = std::make_shared<PendingRequests>();
-        auto& client = derived().makeClient(clientExecutor());
-        client.set_auto_pub_response(true);
-        client.set_auto_ping_response(true);
+        m_client = derived().makeClient(m_strand);
 
-        derived().asyncHandshake([this](am::error_code ec) {
-          LOG(debug) << "MQTT handshake complete: " << ec.message();
-          if (!m_running)
+        derived().asyncHandshake([this, self, client = m_client](am::error_code ec) {
+          if (!isCurrent(client))
             return;
 
+          LOG(debug) << "MQTT handshake complete: " << ec.message();
           if (ec)
           {
             LOG(warning) << "MqttClientImpl::connect: cannot connect: " << ec.message()
@@ -421,57 +364,44 @@ namespace mtconnect {
           am::v3_1_1::connect_packet packet {true, 10, m_identity, std::move(will), m_username,
                                              m_password};
 
-          derived().getClient().async_send(am::force_move(packet), [this](am::error_code ec) {
-            if (!m_running)
-              return;
+          client->async_start(
+              am::force_move(packet),
+              [this, self, client](am::error_code ec,
+                                   std::optional<am::v3_1_1::connack_packet> connack) {
+                if (!isCurrent(client))
+                  return;
 
-            if (ec)
-            {
-              LOG(info) << "MQTT " << m_url << ": connection failed: " << ec.message();
-              disconnected();
-              return;
-            }
+                if (!ec && connack && connack->code() == am::connect_return_code::accepted)
+                {
+                  LOG(info) << "MQTT ConnAck: MQTT Connected";
+                  m_established = true;
+                  recvLoop(client);
 
-            recvLoop();
-          });
+                  if (m_handler && m_handler->m_connected)
+                  {
+                    m_handler->m_connected(self);
+                  }
+                  else
+                  {
+                    LOG(debug) << "No connect handler, setting connected";
+                    m_connected = true;
+                  }
+                }
+                else
+                {
+                  LOG(info) << "MQTT ConnAck: MQTT connection failed: " << ec.message();
+                  disconnected();
+                }
+              });
         });
       }
 
-      /// @brief Handle the broker's answer to the CONNECT
-      /// @return `true` if the connection was accepted
-      bool connectAcknowledged(const am::v3_1_1::connack_packet& connack)
+      /// @brief Pull the next incoming PUBLISH and re-arm.
+      template <typename Client>
+      void recvLoop(const Client& client)
       {
-        if (connack.code() != am::connect_return_code::accepted)
-        {
-          LOG(info) << "MQTT ConnAck: MQTT connection failed: "
-                    << am::make_error_code(connack.code()).message();
-          disconnected();
-          return false;
-        }
-
-        LOG(info) << "MQTT ConnAck: MQTT Connected";
-        m_established = true;
-
-        postToAgent([this](const std::shared_ptr<MqttClient>& self) {
-          if (m_handler && m_handler->m_connected)
-          {
-            m_handler->m_connected(self);
-          }
-          else
-          {
-            LOG(debug) << "No connect handler, setting connected";
-            m_connected = true;
-          }
-        });
-
-        return true;
-      }
-
-      /// @brief Pull the next incoming packet and re-arm.
-      void recvLoop()
-      {
-        derived().getClient().async_recv([this](am::error_code ec, auto pv) {
-          if (!m_running)
+        client->async_recv([this, self = shared_from_this(), client](am::error_code ec, auto pv) {
+          if (!isCurrent(client))
             return;
 
           if (ec)
@@ -481,43 +411,18 @@ namespace mtconnect {
             return;
           }
 
-          bool open = true;
           if (pv)
           {
-            pv->visit(am::overload {
-                [&](const am::v3_1_1::connack_packet& p) { open = connectAcknowledged(p); },
-                [&](const am::v3_1_1::publish_packet& p) {
-                  LOG(trace) << "topic_name: " << p.topic();
-                  receive(std::string(p.topic()), std::string(p.payload()));
-                },
-                [&](const am::v3_1_1::puback_packet& p) {
-                  complete(*m_pending, p.packet_id(), {});
-                },
-                // Ends a QoS 2 publish. The endpoint has already answered the PUBREC.
-                [&](const am::v3_1_1::pubcomp_packet& p) {
-                  complete(*m_pending, p.packet_id(), {});
-                },
-                [&](const am::v3_1_1::suback_packet& p) {
-                  // There is one topic in each SUBSCRIBE
-                  complete(*m_pending, p.packet_id(),
-                           p.entries().empty()
-                               ? am::make_error_code(am::disconnect_reason_code::protocol_error)
-                               : am::make_error_code(p.entries().front()));
-                },
-                [](const auto&) {}});
+            pv->visit(am::overload {[&](const am::v3_1_1::publish_packet& p) {
+                                      LOG(trace) << "topic_name: " << p.topic();
+                                      if (m_handler && m_handler->m_receive)
+                                        m_handler->m_receive(self, std::string(p.topic()),
+                                                             std::string(p.payload()));
+                                    },
+                                    [](const auto&) {}});
           }
 
-          if (open)
-            recvLoop();
-        });
-      }
-
-      void receive(std::string topic, std::string contents)
-      {
-        postToAgent([this, topic = std::move(topic),
-                     contents = std::move(contents)](const std::shared_ptr<MqttClient>& self) {
-          if (m_handler && m_handler->m_receive)
-            m_handler->m_receive(self, topic, contents);
+          recvLoop(client);
         });
       }
 
@@ -528,16 +433,10 @@ namespace mtconnect {
         m_established = false;
         m_connected = false;
 
-        failAll(*m_pending);
-
         LOG(info) << "Calling handler disconnected";
 
-        postToAgent([this](const std::shared_ptr<MqttClient>& self) {
-          // Again, because a connected handler that was still queued will have set it.
-          m_connected = false;
-          if (m_handler && m_handler->m_disconnected)
-            m_handler->m_disconnected(self);
-        });
+        if (m_handler && m_handler->m_disconnected)
+          m_handler->m_disconnected(shared_from_this());
 
         reconnect();
       }
@@ -546,15 +445,12 @@ namespace mtconnect {
       {
         NAMED_SCOPE("MqttClientImpl::reconnect");
 
-        auto runtime = getRuntime();
-        if (!runtime)
-          return;
-
         LOG(info) << "Start reconnect timer";
 
-        runtime->m_reconnectTimer.expires_after(m_connectInterval);
-        runtime->m_reconnectTimer.async_wait([this](const boost::system::error_code& error) {
-          if (!error && m_running)
+        m_reconnectTimer.expires_after(m_connectInterval);
+        m_reconnectTimer.async_wait([this, self = shared_from_this(),
+                                     client = m_client](const boost::system::error_code& error) {
+          if (!error && isCurrent(client))
           {
             LOG(info) << "MqttClientImpl::reconnect: reconnect now";
             connect();
@@ -563,109 +459,87 @@ namespace mtconnect {
       }
 
     protected:
-      /// @brief The `io_context` for one client and the single thread that runs it
-      struct Runtime
-      {
-        // One thread runs the context. The hint is left at the default since other threads post.
-        boost::asio::io_context m_context;
-        boost::asio::executor_work_guard<boost::asio::io_context::executor_type> m_guard {
-            boost::asio::make_work_guard(m_context)};
-        boost::asio::steady_timer m_reconnectTimer {m_context};
-        boost::asio::steady_timer m_disconnectTimer {m_context};
-        boost::thread m_thread;
-
-        void start()
-        {
-          boost::thread::attributes attrs;
-#ifndef _WINDOWS
-          // musl's default stack is too small, as for the agent's workers.
-          if (attrs.get_stack_size() < configuration::AsyncContext::WorkerStackSize)
-            attrs.set_stack_size(configuration::AsyncContext::WorkerStackSize);
-#endif
-          m_thread = boost::thread(attrs, [this]() {
-            while (!m_context.stopped())
-            {
-              try
-              {
-                m_context.run();
-              }
-              catch (const std::exception& e)
-              {
-                LOG(error) << "MQTT client: uncaught exception: " << e.what();
-              }
-            }
-          });
-        }
-
-        void join()
-        {
-          if (m_thread.joinable())
-            m_thread.join();
-        }
-      };
-
       /// @brief Longest time to wait for the DISCONNECT to be sent when stopping
       static constexpr std::chrono::milliseconds DisconnectTimeout {1000};
 
-      std::shared_ptr<Runtime> getRuntime()
-      {
-        std::lock_guard<std::mutex> lock(m_runtimeMutex);
-        return m_runtime;
-      }
+      /// @brief Time between attempts to close a connection that is still being made
+      static constexpr std::chrono::milliseconds CloseInterval {50};
 
-      /// @brief Get the executor for the async_mqtt client. Only called on the client's thread.
-      boost::asio::any_io_executor clientExecutor()
-      {
-        auto runtime = getRuntime();
-        return runtime ? runtime->m_context.get_executor() : m_ioContext.get_executor();
-      }
-
-      /// @brief Run a function on the client's thread
-      /// @return `false` if the client has been stopped
+      /// @brief Run a function on the strand unless the client has been stopped
+      /// @return `false` if the client is not running
       template <typename F>
       bool postToClient(F&& f)
       {
-        std::lock_guard<std::mutex> lock(m_runtimeMutex);
-        if (!m_runtime)
+        if (!m_running)
           return false;
-        boost::asio::post(m_runtime->m_context, std::forward<F>(f));
+        // Not checked again, requests that are queued before stop() are still sent.
+        boost::asio::post(m_strand,
+                          [self = shared_from_this(), f = std::forward<F>(f)]() mutable { f(); });
         return true;
       }
 
-      /// @brief Run a function on the agent's `io_context`, in order, unless the client has stopped
-      template <typename F>
-      void postToAgent(F&& f)
+      /// @brief Check if a handler belongs to the current connection
+      template <typename Client>
+      bool isCurrent(const Client& client) const
       {
-        boost::asio::post(m_agentStrand,
-                          [weak = this->weak_from_this(), f = std::forward<F>(f)]() mutable {
-                            if (auto self = weak.lock(); self && self->isRunning())
-                              f(self);
-                          });
+        return m_running && client == m_client;
       }
 
-      /// @brief Disconnect cleanly and end the client's thread. Only called on the client's thread.
-      void shutdown(Runtime& runtime)
+      /// @brief Disconnect cleanly and close the connection. Only called on the strand.
+      void shutdown()
       {
-        runtime.m_reconnectTimer.cancel();
+        m_reconnectTimer.cancel();
+        m_session++;
 
-        if (!m_established || !derived().hasClient())
+        // No longer the current connection, so its handlers do nothing even after a restart.
+        auto client = std::exchange(m_client, nullptr);
+        if (!client)
+          return;
+
+        if (!std::exchange(m_established, false))
         {
-          runtime.m_context.stop();
+          closeUntilReleased(client);
           return;
         }
 
-        m_established = false;
-        runtime.m_disconnectTimer.expires_after(DisconnectTimeout);
-        runtime.m_disconnectTimer.async_wait([&runtime](const boost::system::error_code& ec) {
+        auto close = [self = shared_from_this(), client]() {
+          boost::system::error_code ec;
+          client->lowest_layer().close(ec);
+        };
+
+        auto timer = std::make_shared<boost::asio::steady_timer>(m_strand, DisconnectTimeout);
+        timer->async_wait([close, timer](const boost::system::error_code& ec) {
           if (!ec)
-            runtime.m_context.stop();
+            close();
         });
 
-        derived().getClient().async_send(
-            am::v3_1_1::disconnect_packet {}, [&runtime, url = m_url](am::error_code ec) {
-              LOG(info) << url << " disconnected: " << ec.message();
-              runtime.m_context.stop();
-            });
+        client->async_disconnect([close, timer, url = m_url](am::error_code ec) {
+          LOG(info) << url << " disconnected: " << ec.message();
+          timer->cancel();
+          close();
+        });
+      }
+
+      /// @brief Close a connection that is still being made. Only called on the strand.
+      ///
+      /// Closing the socket does not cancel the lookup of the host, and async_mqtt opens the socket
+      /// again when the lookup completes. The agent waits for its `io_context` to run out of work
+      /// when it reloads, so repeat the close until the handlers have released the connection.
+      void closeUntilReleased(const std::weak_ptr<client_t>& connection)
+      {
+        auto client = connection.lock();
+        if (!client)
+          return;
+
+        boost::system::error_code ec;
+        client->lowest_layer().close(ec);
+
+        auto timer = std::make_shared<boost::asio::steady_timer>(m_strand, CloseInterval);
+        timer->async_wait([this, self = shared_from_this(), timer,
+                           connection](const boost::system::error_code& ec) {
+          if (!ec)
+            closeUntilReleased(connection);
+        });
       }
 
     protected:
@@ -678,18 +552,17 @@ namespace mtconnect {
       std::optional<std::string> m_username;
       std::optional<std::string> m_password;
 
-      // Orders the handlers and callbacks that run on the agent's workers
-      boost::asio::strand<boost::asio::io_context::executor_type> m_agentStrand;
+      // Everything below is only used on the strand
+      boost::asio::strand<boost::asio::io_context::executor_type> m_strand;
+      boost::asio::steady_timer m_reconnectTimer;
 
-      // CONNACK received and connection not lost. Only used on the client's thread.
+      // CONNACK received and connection not lost
       bool m_established {false};
 
-      // The requests on the current connection. Only used on the client's thread.
-      std::shared_ptr<PendingRequests> m_pending;
+      // Incremented by every stop, to ignore the results of requests from before it
+      uint64_t m_session {0};
 
-      std::mutex m_lifecycleMutex;  // serializes start() and stop()
-      std::mutex m_runtimeMutex;    // protects m_runtime
-      std::shared_ptr<Runtime> m_runtime;
+      std::shared_ptr<client_t> m_client;
     };
 
     /// @brief Create an Mqtt TCP Client
@@ -698,12 +571,7 @@ namespace mtconnect {
     public:
       using base = MqttClientImpl<MqttTcpClient>;
       using base::base;
-      using client_t = am::endpoint<am::role::client, am::protocol::mqtt>;
-
-      // Defined out-of-line in mqtt_client_impl.cpp so the async_mqtt client
-      // instantiation (and its debug info) is emitted once instead of in every
-      // TU that constructs this type. See extern template declarations below.
-      ~MqttTcpClient();
+      using base::client_t;
 
       /// @brief Get a shared pointer to this
       /// @return shared pointer to this
@@ -712,14 +580,10 @@ namespace mtconnect {
         return static_pointer_cast<MqttTcpClient>(shared_from_this());
       }
 
-      client_t& makeClient(const boost::asio::any_io_executor& executor)
+      std::shared_ptr<client_t> makeClient(const boost::asio::any_io_executor& executor)
       {
-        m_client = std::make_unique<client_t>(am::protocol_version::v3_1_1, executor);
-        return *m_client;
+        return std::make_shared<client_t>(executor);
       }
-      client_t& getClient() { return *m_client; }
-      bool hasClient() const { return static_cast<bool>(m_client); }
-      std::unique_ptr<client_t> releaseClient() { return std::move(m_client); }
 
       template <typename Handler>
       void asyncHandshake(Handler&& handler)
@@ -728,8 +592,6 @@ namespace mtconnect {
                                              std::forward<Handler>(handler));
       }
 
-    protected:
-      std::unique_ptr<client_t> m_client;
     };
 
     /// @brief Create an Mqtt TLS Client
@@ -738,10 +600,7 @@ namespace mtconnect {
     public:
       using base = MqttClientImpl<MqttTlsClient>;
       using base::base;
-      using client_t = am::endpoint<am::role::client, am::protocol::mqtts>;
-
-      // Out-of-line (mqtt_client_impl.cpp); see extern template declarations below.
-      ~MqttTlsClient();
+      using base::client_t;
 
       /// @brief Get a shared pointer to this
       /// @return shared pointer to this
@@ -750,15 +609,11 @@ namespace mtconnect {
         return static_pointer_cast<MqttTlsClient>(shared_from_this());
       }
 
-      client_t& makeClient(const boost::asio::any_io_executor& executor)
+      std::shared_ptr<client_t> makeClient(const boost::asio::any_io_executor& executor)
       {
         configureTls();
-        m_client = std::make_unique<client_t>(am::protocol_version::v3_1_1, executor, m_tlsContext);
-        return *m_client;
+        return std::make_shared<client_t>(executor, m_tlsContext);
       }
-      client_t& getClient() { return *m_client; }
-      bool hasClient() const { return static_cast<bool>(m_client); }
-      std::unique_ptr<client_t> releaseClient() { return std::move(m_client); }
 
       template <typename Handler>
       void asyncHandshake(Handler&& handler)
@@ -788,10 +643,8 @@ namespace mtconnect {
         }
       }
 
-      // m_tlsContext must outlive m_client (the ssl stream holds it by reference)
       boost::asio::ssl::context m_tlsContext {boost::asio::ssl::context::tls};
       bool m_tlsConfigured {false};
-      std::unique_ptr<client_t> m_client;
     };
 
     /// @brief Create an Mqtt WebSocket Client
@@ -800,10 +653,7 @@ namespace mtconnect {
     public:
       using base = MqttClientImpl<MqttWSClient>;
       using base::base;
-      using client_t = am::endpoint<am::role::client, am::protocol::ws>;
-
-      // Out-of-line (mqtt_client_impl.cpp); see extern template declarations below.
-      ~MqttWSClient();
+      using base::client_t;
 
       /// @brief Get a shared pointer to this
       /// @return shared pointer to this
@@ -812,14 +662,10 @@ namespace mtconnect {
         return static_pointer_cast<MqttWSClient>(shared_from_this());
       }
 
-      client_t& makeClient(const boost::asio::any_io_executor& executor)
+      std::shared_ptr<client_t> makeClient(const boost::asio::any_io_executor& executor)
       {
-        m_client = std::make_unique<client_t>(am::protocol_version::v3_1_1, executor);
-        return *m_client;
+        return std::make_shared<client_t>(executor);
       }
-      client_t& getClient() { return *m_client; }
-      bool hasClient() const { return static_cast<bool>(m_client); }
-      std::unique_ptr<client_t> releaseClient() { return std::move(m_client); }
 
       template <typename Handler>
       void asyncHandshake(Handler&& handler)
@@ -828,8 +674,6 @@ namespace mtconnect {
                                              std::forward<Handler>(handler));
       }
 
-    protected:
-      std::unique_ptr<client_t> m_client;
     };
 
     /// @brief Create an Mqtt TLS WebSocket Client
@@ -838,10 +682,7 @@ namespace mtconnect {
     public:
       using base = MqttClientImpl<MqttTlsWSClient>;
       using base::base;
-      using client_t = am::endpoint<am::role::client, am::protocol::wss>;
-
-      // Out-of-line (mqtt_client_impl.cpp); see extern template declarations below.
-      ~MqttTlsWSClient();
+      using base::client_t;
 
       /// @brief Get a shared pointer to this
       /// @return shared pointer to this
@@ -850,15 +691,11 @@ namespace mtconnect {
         return static_pointer_cast<MqttTlsWSClient>(shared_from_this());
       }
 
-      client_t& makeClient(const boost::asio::any_io_executor& executor)
+      std::shared_ptr<client_t> makeClient(const boost::asio::any_io_executor& executor)
       {
         configureTls();
-        m_client = std::make_unique<client_t>(am::protocol_version::v3_1_1, executor, m_tlsContext);
-        return *m_client;
+        return std::make_shared<client_t>(executor, m_tlsContext);
       }
-      client_t& getClient() { return *m_client; }
-      bool hasClient() const { return static_cast<bool>(m_client); }
-      std::unique_ptr<client_t> releaseClient() { return std::move(m_client); }
 
       template <typename Handler>
       void asyncHandshake(Handler&& handler)
@@ -879,10 +716,8 @@ namespace mtconnect {
           m_tlsContext.load_verify_file(*cacert);
       }
 
-      // m_tlsContext must outlive m_client (the ssl stream holds it by reference)
       boost::asio::ssl::context m_tlsContext {boost::asio::ssl::context::tls};
       bool m_tlsConfigured {false};
-      std::unique_ptr<client_t> m_client;
     };
 
     // Instantiate the async_mqtt-heavy MqttClientImpl<> once, in

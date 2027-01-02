@@ -109,10 +109,22 @@ protected:
     client->publish(topic, payload, am::qos::at_least_once);
   }
 
-  shared_ptr<TcpClient> tcp() { return make_shared<TcpClient>(ioc(), "127.0.0.1", m_adapter->getPort()); }
-  shared_ptr<TlsClient> tls() { return make_shared<TlsClient>(ioc(), "127.0.0.1", m_adapter->getPort()); }
-  shared_ptr<WsClient> ws() { return make_shared<WsClient>(ioc(), "127.0.0.1", m_adapter->getPort(), "/"); }
-  shared_ptr<WssClient> wss() { return make_shared<WssClient>(ioc(), "127.0.0.1", m_adapter->getPort(), "/"); }
+  shared_ptr<TcpClient> tcp()
+  {
+    return make_shared<TcpClient>(ioc(), "127.0.0.1", m_adapter->getPort());
+  }
+  shared_ptr<TlsClient> tls()
+  {
+    return make_shared<TlsClient>(ioc(), "127.0.0.1", m_adapter->getPort());
+  }
+  shared_ptr<WsClient> ws()
+  {
+    return make_shared<WsClient>(ioc(), "127.0.0.1", m_adapter->getPort(), "/");
+  }
+  shared_ptr<WssClient> wss()
+  {
+    return make_shared<WssClient>(ioc(), "127.0.0.1", m_adapter->getPort(), "/");
+  }
 
   observation::ObservationPtr latest(const string& id)
   {
@@ -448,7 +460,8 @@ TEST_F(MqttBrokerAdapterTest, should_not_wait_for_sessions_to_expire_when_stoppe
 {
   startBroker({});
   // CONNECT, version 5, keep alive 60s, session expiry interval 3600s, client id "v5"
-  auto socket = openSocket("\x10\x14\x00\x04MQTT\x05\x00\x00\x3c\x05\x11\x00\x00\x0e\x10\x00\x02v5"s);
+  auto socket =
+      openSocket("\x10\x14\x00\x04MQTT\x05\x00\x00\x3c\x05\x11\x00\x00\x0e\x10\x00\x02v5"s);
   ASSERT_TRUE(waitFor(5s, [&]() { return socket.available() > 0; }));
   char connack[4] {};
   boost::asio::read(socket, boost::asio::buffer(connack));

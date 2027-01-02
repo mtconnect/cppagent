@@ -28,6 +28,7 @@
 #include <future>
 #include <iostream>
 #include <memory>
+#include <random>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -56,20 +57,34 @@ protected:
   {
     m_cache = make_unique<FileCache>();
 
-    // The gzip resource is shared and mutable: the tests below touch() it, and a
-    // prior run (or clock skew on a shared checkout, e.g. across VMs) can leave it
-    // with a future mtime -- which git does not track. A future source mtime makes
-    // a freshly compressed .gz look older than its source and breaks the timing
-    // assumptions of the compression tests. Normalize it to the past so every test
-    // starts deterministically.
+    // ctest runs every test in its own process, in parallel. The compression tests create, remove,
+    // and touch files, so each test gets its own copy of the source in a unique directory.
     namespace fs = std::filesystem;
-    const fs::path source = fs::path(TEST_RESOURCE_DIR) / "zipped_file.txt";
-    if (fs::exists(source))
-      fs::last_write_time(source, fs::file_time_type::clock::now() - 2s);
+    std::random_device random;
+    const auto name =
+        "file_cache_test_" + std::to_string(random()) + "_" + std::to_string(random());
+    const fs::path directory = fs::temp_directory_path() / name;
+    ASSERT_TRUE(fs::create_directory(directory));
+    m_gzipDir = fs::canonical(directory);
+
+    // Put the source in the past so a newly compressed file is always newer than it.
+    const fs::path source = m_gzipDir / "zipped_file.txt";
+    fs::copy_file(fs::path(TEST_RESOURCE_DIR) / "zipped_file.txt", source);
+    fs::last_write_time(source, fs::file_time_type::clock::now() - 2s);
   }
 
-  void TearDown() override { m_cache.reset(); }
+  void TearDown() override
+  {
+    // Wait for the compression pool to finish before removing its files.
+    m_cache.reset();
+    if (!m_gzipDir.empty())
+    {
+      std::error_code ec;
+      std::filesystem::remove_all(m_gzipDir, ec);
+    }
+  }
 
+  std::filesystem::path m_gzipDir;
   unique_ptr<FileCache> m_cache;
 };
 
@@ -158,14 +173,14 @@ TEST_F(FileCacheTest, file_cache_should_compress_file)
   namespace fs = std::filesystem;
 
   // Cleanup
-  fs::path zipped(TEST_RESOURCE_DIR);
+  fs::path zipped(m_gzipDir);
   zipped /= "zipped_file.txt.gz";
   if (fs::exists(zipped))
   {
     fs::remove(zipped);
   }
 
-  m_cache->addDirectory("/resources", TEST_RESOURCE_DIR, "none.txt");
+  m_cache->addDirectory("/resources", m_gzipDir.string(), "none.txt");
   m_cache->setMinCompressedFileSize(1024);
   auto file = m_cache->getFile("/resources/zipped_file.txt");
 
@@ -193,14 +208,14 @@ TEST_F(FileCacheTest, file_cache_should_compress_file_from_io_context)
   namespace fs = std::filesystem;
 
   // Cleanup
-  fs::path zipped(TEST_RESOURCE_DIR);
+  fs::path zipped(m_gzipDir);
   zipped /= "zipped_file.txt.gz";
   if (fs::exists(zipped))
   {
     fs::remove(zipped);
   }
 
-  m_cache->addDirectory("/resources", TEST_RESOURCE_DIR, "none.txt");
+  m_cache->addDirectory("/resources", m_gzipDir.string(), "none.txt");
   m_cache->setMinCompressedFileSize(1024);
 
   boost::asio::io_context context;
@@ -233,14 +248,36 @@ TEST_F(FileCacheTest, file_cache_should_compress_file_from_io_context)
   }
 }
 
+// The request waits for the compression on a worker of the agent's context. When the context has
+// nothing else to do, the request must still return as soon as the file is compressed.
+TEST_F(FileCacheTest, compression_should_not_wait_for_an_idle_io_context)
+{
+  m_cache->addDirectory("/resources", m_gzipDir.string(), "none.txt");
+  m_cache->setMinCompressedFileSize(1024);
+
+  boost::asio::io_context context;
+  CachedFilePtr gzFile;
+  std::chrono::steady_clock::duration elapsed {};
+  boost::asio::post(context, [&]() {
+    const auto start = std::chrono::steady_clock::now();
+    gzFile = m_cache->getFile("/resources/zipped_file.txt", "gzip, deflate"s, &context);
+    elapsed = std::chrono::steady_clock::now() - start;
+  });
+  context.run();
+
+  ASSERT_TRUE(gzFile);
+  EXPECT_TRUE(gzFile->m_pathGz);
+  EXPECT_LT(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(), 500);
+}
+
 TEST_F(FileCacheTest, concurrent_requests_share_one_gzip_generation)
 {
   namespace fs = std::filesystem;
 
-  const fs::path zipped = fs::path(TEST_RESOURCE_DIR) / "zipped_file.txt.gz";
+  const fs::path zipped = m_gzipDir / "zipped_file.txt.gz";
   fs::remove(zipped);
 
-  m_cache->addDirectory("/resources", TEST_RESOURCE_DIR, "none.txt");
+  m_cache->addDirectory("/resources", m_gzipDir.string(), "none.txt");
   m_cache->setMinCompressedFileSize(1024);
 
   std::barrier ready {3};
@@ -266,14 +303,14 @@ TEST_F(FileCacheTest, destroys_compression_pool_without_leaving_temporary_file)
 {
   namespace fs = std::filesystem;
 
-  const fs::path zipped = fs::path(TEST_RESOURCE_DIR) / "zipped_file.txt.gz";
-  const fs::path temporary = fs::path(TEST_RESOURCE_DIR) / "zipped_file.txt.gz.tmp";
+  const fs::path zipped = m_gzipDir / "zipped_file.txt.gz";
+  const fs::path temporary = m_gzipDir / "zipped_file.txt.gz.tmp";
   fs::remove(zipped);
   fs::remove(temporary);
 
   {
     FileCache cache;
-    cache.addDirectory("/resources", TEST_RESOURCE_DIR, "none.txt");
+    cache.addDirectory("/resources", m_gzipDir.string(), "none.txt");
     cache.setMinCompressedFileSize(1024);
     ASSERT_TRUE(cache.getFile("/resources/zipped_file.txt", "gzip, deflate"s));
   }
@@ -297,14 +334,14 @@ TEST_F(FileCacheTest, file_cache_should_recompress_if_gzip_older_than_file)
   namespace ch = std::chrono;
 
   // Cleanup
-  fs::path zipped(TEST_RESOURCE_DIR);
+  fs::path zipped(m_gzipDir);
   zipped /= "zipped_file.txt.gz";
   if (fs::exists(zipped))
   {
     fs::remove(zipped);
   }
 
-  m_cache->addDirectory("/resources", TEST_RESOURCE_DIR, "none.txt");
+  m_cache->addDirectory("/resources", m_gzipDir.string(), "none.txt");
   m_cache->setMinCompressedFileSize(1024);
   auto gzFile = waitForGzip(*m_cache);
 

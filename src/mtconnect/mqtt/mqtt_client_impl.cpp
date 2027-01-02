@@ -16,9 +16,9 @@
 //
 
 // Single translation unit that instantiates the async_mqtt-heavy
-// MqttClientImpl<> templates and the concrete clients' destructors. Every other
-// TU that includes mqtt_client_impl.hpp sees the matching `extern template`
-// declarations and so does NOT re-instantiate this machinery. This keeps the
+// MqttClientImpl<> templates. Every other TU that includes mqtt_client_impl.hpp
+// sees the matching `extern template` declarations and so does NOT
+// re-instantiate this machinery. This keeps the
 // full async_mqtt / Boost.Asio template instantiation (and, in Debug, its debug
 // info) out of all the sink/adapter/test TUs, which otherwise pushed the Debug
 // agent_lib past the 4 GB COFF archive limit (MSVC LNK1248).
@@ -33,14 +33,5 @@ namespace mtconnect {
     template class AGENT_LIB_API MqttClientImpl<MqttTlsClient>;
     template class AGENT_LIB_API MqttClientImpl<MqttWSClient>;
     template class AGENT_LIB_API MqttClientImpl<MqttTlsWSClient>;
-
-    // Out-of-line destructors: destroying the std::unique_ptr<client_t> member
-    // instantiates ~am::endpoint<> here (once) instead of in every TU that
-    // constructs a client via make_shared. They stop the client's thread first,
-    // since it uses that member.
-    MqttTcpClient::~MqttTcpClient() { stop(); }
-    MqttTlsClient::~MqttTlsClient() { stop(); }
-    MqttWSClient::~MqttWSClient() { stop(); }
-    MqttTlsWSClient::~MqttTlsWSClient() { stop(); }
   }  // namespace mqtt_client
 }  // namespace mtconnect

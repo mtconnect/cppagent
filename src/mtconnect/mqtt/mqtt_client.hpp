@@ -124,7 +124,7 @@ namespace mtconnect {
       std::optional<std::string> m_willTopic;
       std::optional<std::string> m_willPayload;
 
-      // Read by the agent's worker threads and the client's own thread
+      // Read and written by the agent's worker threads
       std::atomic<bool> m_running {false};
       std::atomic<bool> m_connected {false};
     };

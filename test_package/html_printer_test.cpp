@@ -19,12 +19,12 @@
 #include <gtest/gtest.h>
 // Keep this comment to keep gtest.h above. (clang-format off/on is not working here!)
 
+#include <boost/beast/core/detail/base64.hpp>
+
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <string>
-
-#include <boost/beast/core/detail/base64.hpp>
 
 #include "agent_test_helper.hpp"
 #include "mtconnect/agent.hpp"
