@@ -248,6 +248,28 @@ TEST_F(FileCacheTest, file_cache_should_compress_file_from_io_context)
   }
 }
 
+// The request waits for the compression on a worker of the agent's context. When the context has
+// nothing else to do, the request must still return as soon as the file is compressed.
+TEST_F(FileCacheTest, compression_should_not_wait_for_an_idle_io_context)
+{
+  m_cache->addDirectory("/resources", m_gzipDir.string(), "none.txt");
+  m_cache->setMinCompressedFileSize(1024);
+
+  boost::asio::io_context context;
+  CachedFilePtr gzFile;
+  std::chrono::steady_clock::duration elapsed {};
+  boost::asio::post(context, [&]() {
+    const auto start = std::chrono::steady_clock::now();
+    gzFile = m_cache->getFile("/resources/zipped_file.txt", "gzip, deflate"s, &context);
+    elapsed = std::chrono::steady_clock::now() - start;
+  });
+  context.run();
+
+  ASSERT_TRUE(gzFile);
+  EXPECT_TRUE(gzFile->m_pathGz);
+  EXPECT_LT(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count(), 500);
+}
+
 TEST_F(FileCacheTest, concurrent_requests_share_one_gzip_generation)
 {
   namespace fs = std::filesystem;

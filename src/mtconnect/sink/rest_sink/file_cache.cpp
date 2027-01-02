@@ -389,8 +389,13 @@ namespace mtconnect::sink::rest_sink {
             if (context)
             {
               using namespace std::chrono_literals;
-              while (future.wait_for(1ms) == std::future_status::timeout)
-                context->run_one_for(1s);
+              // Keep the context's other work going. Only block on the compression, since its
+              // completion does not wake a thread that is waiting in the context.
+              while (future.wait_for(0ms) == std::future_status::timeout)
+              {
+                if (context->poll_one() == 0)
+                  future.wait_for(1ms);
+              }
             }
             else
             {
