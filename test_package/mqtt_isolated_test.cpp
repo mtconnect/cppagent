@@ -113,23 +113,25 @@ namespace async_mqtt {
   };
 }  // namespace async_mqtt
 
+class LateWriteClient;
+
+namespace mtconnect::mqtt_client {
+  template <>
+  struct MqttClientTransport<LateWriteClient> : MqttClientType<LateWriteSocket>
+  {};
+}  // namespace mtconnect::mqtt_client
+
 class LateWriteClient : public MqttClientImpl<LateWriteClient>
 {
 public:
   using base = MqttClientImpl<LateWriteClient>;
   using base::base;
-  using client_t = am::endpoint<am::role::client, LateWriteSocket>;
+  using base::client_t;
 
-  ~LateWriteClient() { stop(); }
-
-  client_t& makeClient(const boost::asio::any_io_executor& executor)
+  std::shared_ptr<client_t> makeClient(const boost::asio::any_io_executor& executor)
   {
-    m_client = std::make_unique<client_t>(am::protocol_version::v3_1_1, executor);
-    return *m_client;
+    return std::make_shared<client_t>(executor);
   }
-  client_t& getClient() { return *m_client; }
-  bool hasClient() const { return static_cast<bool>(m_client); }
-  std::unique_ptr<client_t> releaseClient() { return std::move(m_client); }
 
   template <typename Handler>
   void asyncHandshake(Handler&& handler)
@@ -138,15 +140,13 @@ public:
     LateWriteSocket::base& socket = m_client->next_layer();
     socket.async_connect(
         tcp::endpoint(boost::asio::ip::address_v4::loopback(), uint16_t(m_port)),
-        [this, handler = std::forward<Handler>(handler)](boost::system::error_code ec) mutable {
+        [client = m_client,
+         handler = std::forward<Handler>(handler)](boost::system::error_code ec) mutable {
           if (!ec)
-            m_client->underlying_accepted();
+            client->get_endpoint().underlying_accepted();
           handler(ec);
         });
   }
-
-protected:
-  std::unique_ptr<client_t> m_client;
 };
 
 TEST(MqttAuthorizationTest, constructs_permissions_without_dynamic_allocation)
@@ -521,9 +521,9 @@ TEST_F(MqttIsolatedUnitTest, mqtt_client_should_publish_last_will)
   ASSERT_TRUE(waitFor(5s, [&]() { return subscriber->received("LastWill", "unavailable"); }));
 }
 
-// The agent runs its io_context on several worker threads. async_mqtt clients are not safe to share
-// between threads, and an acknowledgement handled before its waiter is registered is lost, which
-// silently ends the stream of publishes that waits for it. Every stream must keep completing.
+// The agent runs its io_context, and the client, on several worker threads. async_mqtt clients may
+// only be used by one thread at a time. Otherwise, acknowledgements are lost, which silently ends the
+// stream of publishes that waits for them. Every stream must keep completing.
 TEST_F(MqttIsolatedUnitTest, publish_streams_should_not_stall_with_multiple_worker_threads)
 {
   constexpr int StreamCount = 3;
@@ -637,9 +637,9 @@ TEST_F(MqttIsolatedUnitTest, should_complete_publish_acknowledged_before_write_c
 }
 
 // When Devices.xml changes the agent stops its worker threads, rebuilds the device model, and
-// restarts them without stopping the sinks. The connection must keep working through the pause, but
-// nothing may call back into the agent until its workers are running again.
-TEST_F(MqttIsolatedUnitTest, client_should_defer_callbacks_while_agent_context_is_paused)
+// restarts them without stopping the sinks. Nothing may call back into the agent during the pause.
+// The connection must survive it and send what was queued when the workers are running again.
+TEST_F(MqttIsolatedUnitTest, client_should_resume_after_agent_context_is_paused)
 {
   ConfigOptions options {{ServerIp, "127.0.0.1"s}, {MqttPort, 0}, {MqttTls, false}};
   createServer(options);
@@ -673,13 +673,14 @@ TEST_F(MqttIsolatedUnitTest, client_should_defer_callbacks_while_agent_context_i
     EXPECT_FALSE(ec);
     callbacks++;
   });
-  EXPECT_TRUE(waitFor(3s, [&]() { return subscriber->received("paused", "still connected"); }));
+  EXPECT_FALSE(waitFor(1s, [&]() { return subscriber->received("paused", "still connected"); }));
   EXPECT_EQ(0, callbacks);
 
   // Resume the agent.
   agentContext.restart();
   worker = std::thread([&]() { agentContext.run(); });
   EXPECT_TRUE(waitFor(3s, [&]() { return callbacks == 1; }));
+  EXPECT_TRUE(waitFor(3s, [&]() { return subscriber->received("paused", "still connected"); }));
 
   client->stop();
   work.reset();
@@ -726,6 +727,58 @@ TEST_F(MqttIsolatedUnitTest, stopping_client_should_release_agent_context)
 
   agentContext.stop();
   worker.join();
+}
+
+// Closing the socket does not stop the lookup of the host, which opens the socket again when it
+// completes. A client that was stopped at that time must still let go of the agent's io_context.
+TEST_F(MqttIsolatedUnitTest, stopping_client_should_release_agent_context_while_connecting)
+{
+  using boost::asio::ip::tcp;
+
+  // Nothing accepts from this listener. When its queue is full, connections are never established.
+  boost::asio::io_context serverContext;
+  tcp::acceptor listener(serverContext);
+  listener.open(tcp::v4());
+  listener.bind(tcp::endpoint(boost::asio::ip::address_v4::loopback(), 0));
+  listener.listen(0);
+  std::list<tcp::socket> queued;
+  for (int i = 0; i < 8; i++)
+  {
+    queued.emplace_back(serverContext);
+    queued.back().async_connect(listener.local_endpoint(), [](boost::system::error_code) {});
+  }
+  serverContext.run_for(200ms);
+
+  boost::asio::io_context agentContext;
+  auto work = boost::asio::make_work_guard(agentContext);
+  std::atomic<int> finished {0};
+  std::list<std::thread> workers;
+  for (int i = 0; i < 4; i++)
+  {
+    workers.emplace_back([&]() {
+      agentContext.run();
+      finished++;
+    });
+  }
+
+  ConfigOptions options {{MqttHost, "127.0.0.1"s},
+                         {MqttPort, int(listener.local_endpoint().port())}};
+  for (int i = 0; i < 200; i++)
+  {
+    auto client =
+        make_shared<MqttTcpClient>(agentContext, options, make_unique<ClientHandler>());
+    client->start();
+    std::this_thread::sleep_for(std::chrono::microseconds((i % 20) * 20));
+    client->stop();
+  }
+  work.reset();
+
+  EXPECT_TRUE(waitFor(5s, [&]() { return finished == 4; }))
+      << "client left work on the agent context after stop";
+
+  agentContext.stop();
+  for (auto& worker : workers)
+    worker.join();
 }
 
 TEST_F(MqttIsolatedUnitTest, client_should_reconnect_when_started_again_after_stop)

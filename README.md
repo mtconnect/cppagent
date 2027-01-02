@@ -309,7 +309,7 @@ Sinks {
 }
 ```
 
-The agent connects to external brokers using MQTT 3.1.1. Each connection runs on its own thread, in addition to those set by `WorkerThreads`.
+The agent connects to external brokers using MQTT 3.1.1. The connections use the threads set by `WorkerThreads`.
 
 ### Embedded MQTT Broker Adapter
 
