@@ -16,8 +16,9 @@
 //
 
 // Single translation unit that instantiates the async_mqtt-heavy
-// MqttClientImpl<> templates. Every other TU that includes mqtt_client_impl.hpp sees the matching `extern template`
-// declarations and so does NOT re-instantiate this machinery. This keeps the
+// MqttClientImpl<> templates. Every other TU that includes mqtt_client_impl.hpp
+// sees the matching `extern template` declarations and so does NOT
+// re-instantiate this machinery. This keeps the
 // full async_mqtt / Boost.Asio template instantiation (and, in Debug, its debug
 // info) out of all the sink/adapter/test TUs, which otherwise pushed the Debug
 // agent_lib past the 4 GB COFF archive limit (MSVC LNK1248).

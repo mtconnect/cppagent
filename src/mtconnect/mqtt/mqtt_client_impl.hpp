@@ -283,7 +283,7 @@ namespace mtconnect {
       {
         if (!m_established)
         {
-          published(topic, boost::asio::error::not_connected, callback);
+          published(m_session, topic, boost::asio::error::not_connected, callback);
           return;
         }
 
@@ -298,24 +298,24 @@ namespace mtconnect {
           if (!unique)
           {
             LOG(error) << "Publish failed: no packet id available for " << topic;
-            published(topic, boost::asio::error::no_buffer_space, callback);
+            published(m_session, topic, boost::asio::error::no_buffer_space, callback);
             return;
           }
           pid = *unique;
         }
 
         m_client->async_publish(am::v3_1_1::publish_packet {pid, topic, payload, opts},
-                                [this, self = shared_from_this(), topic,
+                                [this, self = shared_from_this(), session = m_session, topic,
                                  callback = std::move(callback)](am::error_code ec, auto) {
-                                  published(topic, ec, callback);
+                                  published(session, topic, ec, callback);
                                 });
       }
 
-      /// @brief Report the result of a publish, unless the client has stopped
-      void published(const std::string& topic, am::error_code ec,
+      /// @brief Report the result of a publish, unless the client has stopped since it was sent
+      void published(uint64_t session, const std::string& topic, am::error_code ec,
                      const std::function<void(std::error_code)>& callback)
       {
-        if (!m_running)
+        if (!m_running || session != m_session)
           return;
         if (ec)
           LOG(error) << "MqttClientImpl::publish: Publish failed to topic " << topic << ": "
@@ -462,6 +462,9 @@ namespace mtconnect {
       /// @brief Longest time to wait for the DISCONNECT to be sent when stopping
       static constexpr std::chrono::milliseconds DisconnectTimeout {1000};
 
+      /// @brief Time between attempts to close a connection that is still being made
+      static constexpr std::chrono::milliseconds CloseInterval {50};
+
       /// @brief Run a function on the strand unless the client has been stopped
       /// @return `false` if the client is not running
       template <typename F>
@@ -486,22 +489,23 @@ namespace mtconnect {
       void shutdown()
       {
         m_reconnectTimer.cancel();
+        m_session++;
 
         // No longer the current connection, so its handlers do nothing even after a restart.
         auto client = std::exchange(m_client, nullptr);
         if (!client)
           return;
 
+        if (!std::exchange(m_established, false))
+        {
+          closeUntilReleased(client);
+          return;
+        }
+
         auto close = [self = shared_from_this(), client]() {
           boost::system::error_code ec;
           client->lowest_layer().close(ec);
         };
-
-        if (!std::exchange(m_established, false))
-        {
-          close();
-          return;
-        }
 
         auto timer = std::make_shared<boost::asio::steady_timer>(m_strand, DisconnectTimeout);
         timer->async_wait([close, timer](const boost::system::error_code& ec) {
@@ -513,6 +517,28 @@ namespace mtconnect {
           LOG(info) << url << " disconnected: " << ec.message();
           timer->cancel();
           close();
+        });
+      }
+
+      /// @brief Close a connection that is still being made. Only called on the strand.
+      ///
+      /// Closing the socket does not cancel the lookup of the host, and async_mqtt opens the socket
+      /// again when the lookup completes. The agent waits for its `io_context` to run out of work
+      /// when it reloads, so repeat the close until the handlers have released the connection.
+      void closeUntilReleased(const std::weak_ptr<client_t>& connection)
+      {
+        auto client = connection.lock();
+        if (!client)
+          return;
+
+        boost::system::error_code ec;
+        client->lowest_layer().close(ec);
+
+        auto timer = std::make_shared<boost::asio::steady_timer>(m_strand, CloseInterval);
+        timer->async_wait([this, self = shared_from_this(), timer,
+                           connection](const boost::system::error_code& ec) {
+          if (!ec)
+            closeUntilReleased(connection);
         });
       }
 
@@ -532,6 +558,9 @@ namespace mtconnect {
 
       // CONNACK received and connection not lost
       bool m_established {false};
+
+      // Incremented by every stop, to ignore the results of requests from before it
+      uint64_t m_session {0};
 
       std::shared_ptr<client_t> m_client;
     };
@@ -614,7 +643,6 @@ namespace mtconnect {
         }
       }
 
-      // m_tlsContext must outlive m_client (the ssl stream holds it by reference)
       boost::asio::ssl::context m_tlsContext {boost::asio::ssl::context::tls};
       bool m_tlsConfigured {false};
     };
@@ -688,7 +716,6 @@ namespace mtconnect {
           m_tlsContext.load_verify_file(*cacert);
       }
 
-      // m_tlsContext must outlive m_client (the ssl stream holds it by reference)
       boost::asio::ssl::context m_tlsContext {boost::asio::ssl::context::tls};
       bool m_tlsConfigured {false};
     };

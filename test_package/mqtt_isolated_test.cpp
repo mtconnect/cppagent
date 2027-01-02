@@ -729,6 +729,58 @@ TEST_F(MqttIsolatedUnitTest, stopping_client_should_release_agent_context)
   worker.join();
 }
 
+// Closing the socket does not stop the lookup of the host, which opens the socket again when it
+// completes. A client that was stopped at that time must still let go of the agent's io_context.
+TEST_F(MqttIsolatedUnitTest, stopping_client_should_release_agent_context_while_connecting)
+{
+  using boost::asio::ip::tcp;
+
+  // Nothing accepts from this listener. When its queue is full, connections are never established.
+  boost::asio::io_context serverContext;
+  tcp::acceptor listener(serverContext);
+  listener.open(tcp::v4());
+  listener.bind(tcp::endpoint(boost::asio::ip::address_v4::loopback(), 0));
+  listener.listen(0);
+  std::list<tcp::socket> queued;
+  for (int i = 0; i < 8; i++)
+  {
+    queued.emplace_back(serverContext);
+    queued.back().async_connect(listener.local_endpoint(), [](boost::system::error_code) {});
+  }
+  serverContext.run_for(200ms);
+
+  boost::asio::io_context agentContext;
+  auto work = boost::asio::make_work_guard(agentContext);
+  std::atomic<int> finished {0};
+  std::list<std::thread> workers;
+  for (int i = 0; i < 4; i++)
+  {
+    workers.emplace_back([&]() {
+      agentContext.run();
+      finished++;
+    });
+  }
+
+  ConfigOptions options {{MqttHost, "127.0.0.1"s},
+                         {MqttPort, int(listener.local_endpoint().port())}};
+  for (int i = 0; i < 200; i++)
+  {
+    auto client =
+        make_shared<MqttTcpClient>(agentContext, options, make_unique<ClientHandler>());
+    client->start();
+    std::this_thread::sleep_for(std::chrono::microseconds((i % 20) * 20));
+    client->stop();
+  }
+  work.reset();
+
+  EXPECT_TRUE(waitFor(5s, [&]() { return finished == 4; }))
+      << "client left work on the agent context after stop";
+
+  agentContext.stop();
+  for (auto& worker : workers)
+    worker.join();
+}
+
 TEST_F(MqttIsolatedUnitTest, client_should_reconnect_when_started_again_after_stop)
 {
   ConfigOptions options {{ServerIp, "127.0.0.1"s}, {MqttPort, 0}, {MqttTls, false}};
