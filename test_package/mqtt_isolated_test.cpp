@@ -138,14 +138,13 @@ public:
   {
     using boost::asio::ip::tcp;
     LateWriteSocket::base& socket = m_client->next_layer();
-    socket.async_connect(
-        tcp::endpoint(boost::asio::ip::address_v4::loopback(), uint16_t(m_port)),
-        [client = m_client,
-         handler = std::forward<Handler>(handler)](boost::system::error_code ec) mutable {
-          if (!ec)
-            client->get_endpoint().underlying_accepted();
-          handler(ec);
-        });
+    socket.async_connect(tcp::endpoint(boost::asio::ip::address_v4::loopback(), uint16_t(m_port)),
+                         [client = m_client, handler = std::forward<Handler>(handler)](
+                             boost::system::error_code ec) mutable {
+                           if (!ec)
+                             client->get_endpoint().underlying_accepted();
+                           handler(ec);
+                         });
   }
 };
 
@@ -522,8 +521,8 @@ TEST_F(MqttIsolatedUnitTest, mqtt_client_should_publish_last_will)
 }
 
 // The agent runs its io_context, and the client, on several worker threads. async_mqtt clients may
-// only be used by one thread at a time. Otherwise, acknowledgements are lost, which silently ends the
-// stream of publishes that waits for them. Every stream must keep completing.
+// only be used by one thread at a time. Otherwise, acknowledgements are lost, which silently ends
+// the stream of publishes that waits for them. Every stream must keep completing.
 TEST_F(MqttIsolatedUnitTest, publish_streams_should_not_stall_with_multiple_worker_threads)
 {
   constexpr int StreamCount = 3;
@@ -543,8 +542,8 @@ TEST_F(MqttIsolatedUnitTest, publish_streams_should_not_stall_with_multiple_work
 
   ConfigOptions clientOptions(options);
   clientOptions[MqttPort] = int(broker->getPort());
-  auto client = make_shared<MqttTcpClient>(workerContext, clientOptions,
-                                           make_unique<ClientHandler>());
+  auto client =
+      make_shared<MqttTcpClient>(workerContext, clientOptions, make_unique<ClientHandler>());
 
   std::vector<std::thread> workers;
   for (int i = 0; i < WorkerCount; i++)
@@ -659,8 +658,8 @@ TEST_F(MqttIsolatedUnitTest, client_should_resume_after_agent_context_is_paused)
 
   ConfigOptions clientOptions(options);
   clientOptions[MqttPort] = int(m_port);
-  auto client = make_shared<MqttTcpClient>(agentContext, clientOptions,
-                                           make_unique<ClientHandler>());
+  auto client =
+      make_shared<MqttTcpClient>(agentContext, clientOptions, make_unique<ClientHandler>());
   client->start();
   EXPECT_TRUE(waitFor(5s, [&]() { return client->isConnected(); }));
 
@@ -706,8 +705,8 @@ TEST_F(MqttIsolatedUnitTest, stopping_client_should_release_agent_context)
 
   ConfigOptions clientOptions(options);
   clientOptions[MqttPort] = int(m_port);
-  auto client = make_shared<MqttTcpClient>(agentContext, clientOptions,
-                                           make_unique<ClientHandler>());
+  auto client =
+      make_shared<MqttTcpClient>(agentContext, clientOptions, make_unique<ClientHandler>());
   client->start();
   EXPECT_TRUE(waitFor(5s, [&]() { return client->isConnected(); }));
 
@@ -765,8 +764,7 @@ TEST_F(MqttIsolatedUnitTest, stopping_client_should_release_agent_context_while_
                          {MqttPort, int(listener.local_endpoint().port())}};
   for (int i = 0; i < 200; i++)
   {
-    auto client =
-        make_shared<MqttTcpClient>(agentContext, options, make_unique<ClientHandler>());
+    auto client = make_shared<MqttTcpClient>(agentContext, options, make_unique<ClientHandler>());
     client->start();
     std::this_thread::sleep_for(std::chrono::microseconds((i % 20) * 20));
     client->stop();

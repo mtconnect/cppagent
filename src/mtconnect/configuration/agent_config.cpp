@@ -35,8 +35,8 @@
 #include <boost/property_tree/xml_parser.hpp>
 
 #include "config_expansion.hpp"
-#include "plugin_registry.hpp"
 #include "mtconnect/config.hpp"
+#include "plugin_registry.hpp"
 
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
@@ -116,7 +116,7 @@ namespace mtconnect::configuration {
     // plugin registry. Keeping their registration out of the core lets the
     // linker dead-strip the plugin objects -- and heavy deps like async_mqtt --
     // from binaries that do not reference them.
-    for (auto &registration : pluginRegistrations())
+    for (auto& registration : pluginRegistrations())
       registration(*this);
 
 #if _WINDOWS

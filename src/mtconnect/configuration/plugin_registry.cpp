@@ -20,7 +20,7 @@
 #include <utility>
 
 namespace mtconnect::configuration {
-  std::vector<PluginRegistration> &pluginRegistrations()
+  std::vector<PluginRegistration>& pluginRegistrations()
   {
     // Meyers singleton: constructed on first use, before AgentConfiguration is
     // created, and independent of static initialization order across modules.

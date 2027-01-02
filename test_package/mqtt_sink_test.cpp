@@ -435,8 +435,8 @@ TEST_F(MqttSinkTest, mqtt_sink_should_publish_agent_device)
   ASSERT_TRUE(waitFor(1s, [&gotDevice]() { return gotDevice; }));
 }
 
-// The agent waits for its workers to run out of work when agent.cfg changes. A sample stream that is
-// waiting for observations must not hold them until its heartbeat of 10 minutes.
+// The agent waits for its workers to run out of work when agent.cfg changes. A sample stream that
+// is waiting for observations must not hold them until its heartbeat of 10 minutes.
 TEST_F(MqttSinkTest, mqtt_sink_should_not_hold_context_after_stop)
 {
   // The broker has its own context so only the agent's work is left on the agent's.

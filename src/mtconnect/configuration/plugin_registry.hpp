@@ -24,7 +24,7 @@ namespace mtconnect::configuration {
   class AgentConfiguration;
 
   /// @brief Signature for a plugin factory-registration callback.
-  using PluginRegistration = std::function<void(AgentConfiguration &)>;
+  using PluginRegistration = std::function<void(AgentConfiguration&)>;
 
   /// @brief The global list of plugin registration callbacks.
   ///
@@ -34,7 +34,7 @@ namespace mtconnect::configuration {
   /// reference out of the core lets the linker dead-strip the plugin object
   /// files — and their heavy dependencies, such as async_mqtt — from binaries
   /// that do not otherwise use the plugin.
-  std::vector<PluginRegistration> &pluginRegistrations();
+  std::vector<PluginRegistration>& pluginRegistrations();
 
   /// @brief Append a plugin registration callback. Always returns true so it
   ///        can be used to initialize a namespace-scope `bool`.
